@@ -6,9 +6,6 @@ name: Release Builds
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - 'v*'
 
 # Ensure all JavaScript actions and composite sub-actions execute on Node.js 24
 # (Node.js 20 is EOL and removed from GitHub-hosted runners).
