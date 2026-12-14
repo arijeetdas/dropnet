@@ -625,6 +625,8 @@ class AppController extends Notifier<AppState> {
   final Set<String> _processedRemoteManualDisconnectNoticeIds = <String>{};
   final Set<String> _knownIncomingRequestIds = <String>{};
   bool _scanningSubnet = false;
+  bool _verifyingProbed = false;
+  Timer? _probedVerifyTimer;
 
   Future<void> bootstrap() async {
     _prefs ??= await SharedPreferences.getInstance();
@@ -901,6 +903,16 @@ class AppController extends Notifier<AppState> {
           await scanLocalSubnetForDevices();
         }
       }),
+    );
+
+    _probedVerifyTimer ??= Timer.periodic(
+      const Duration(seconds: 8),
+      (_) {
+        if (!state.fullPrivateModeEnabled &&
+            _discovery.probedDevices.isNotEmpty) {
+          unawaited(verifyProbedDevices());
+        }
+      },
     );
   }
 
@@ -1279,17 +1291,55 @@ class AppController extends Notifier<AppState> {
     );
   }
 
+  /// Re-checks already-known subnet-probed peers via direct TCP so their
+  /// presence, absence, and updated metadata stay accurate even when UDP
+  /// broadcast and mDNS multicast are unavailable.
+  Future<void> verifyProbedDevices() async {
+    if (state.fullPrivateModeEnabled || _verifyingProbed) {
+      return;
+    }
+    final probed = _discovery.probedDevices;
+    if (probed.isEmpty) {
+      return;
+    }
+    _verifyingProbed = true;
+    try {
+      await Future.wait(
+        probed.map((peer) async {
+          try {
+            final updated = await _transfer.checkDirectDevice(
+              peer.ipAddress,
+              peer.port ?? TcpTransferService.defaultPort,
+              connectTimeout: const Duration(milliseconds: 350),
+              responseTimeout: const Duration(milliseconds: 350),
+              userInitiatedDirectIp: false,
+            );
+            if (updated.deviceId != _discovery.deviceId) {
+              _discovery.upsertProbedDevice(updated);
+            }
+          } catch (_) {
+            _discovery.removeProbedDevice(peer);
+          }
+        }),
+      );
+    } finally {
+      _verifyingProbed = false;
+    }
+  }
+
   /// Fallback discovery for networks that block UDP broadcast/mDNS
   /// multicast between clients (or recover peers that vanished during mobile
-  /// Wi-Fi sleep). First probes recently seen peer endpoints in <350ms, then
-  /// gently sweeps the /24 subnet in small non-blocking batches so UI frames
-  /// on iOS/Android stay responsive. A no-op while Full Private Mode is on.
+  /// Wi-Fi sleep). First verifies existing probed peers, then probes recently
+  /// seen peer endpoints in <350ms, then gently sweeps the /24 subnet in
+  /// small non-blocking batches so UI frames on iOS/Android stay responsive. A
+  /// no-op while Full Private Mode is on.
   Future<void> scanLocalSubnetForDevices() async {
     if (state.fullPrivateModeEnabled || _scanningSubnet) {
       return;
     }
     _scanningSubnet = true;
     try {
+      await verifyProbedDevices();
       final knownIps = state.devices
           .map((d) => d.ipAddress.trim())
           .where((ip) => ip.isNotEmpty)
@@ -2199,6 +2249,17 @@ class AppController extends Notifier<AppState> {
           categorizeFiles: state.categorizeReceivedFiles,
         ),
     ]);
+    await verifyProbedDevices();
+    if (!state.fullPrivateModeEnabled && state.devices.isEmpty) {
+      unawaited(
+        Future<void>.delayed(const Duration(seconds: 2), () {
+          if (!state.fullPrivateModeEnabled && state.devices.isEmpty) {
+            return scanLocalSubnetForDevices();
+          }
+          return Future<void>.value();
+        }),
+      );
+    }
   }
 
   /// User-triggered "Clear App Cache" action from Advanced Settings: an
@@ -3497,6 +3558,8 @@ class AppController extends Notifier<AppState> {
   }
 
   void _disposeResources() {
+    _probedVerifyTimer?.cancel();
+    _probedVerifyTimer = null;
     _devicesSub?.cancel();
     _activeSub?.cancel();
     _completedTransferSub?.cancel();

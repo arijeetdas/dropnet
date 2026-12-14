@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/state/app_state.dart';
 import '../../core/utils/dialog_utils.dart';
 import 'transfer_session_presenter.dart';
+import 'widgets/cancel_transfer_dialog.dart';
 import 'widgets/transfer_session_view.dart';
 
 class TransferSessionScreen extends ConsumerStatefulWidget {
@@ -39,65 +40,13 @@ class _TransferSessionScreenState extends ConsumerState<TransferSessionScreen> {
     BuildContext context,
     TransferSessionViewData data,
   ) async {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
     final confirm = await showDropNetDialog<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
-        backgroundColor: colorScheme.surface,
-        icon: Container(
-          width: 56,
-          height: 56,
-          decoration: BoxDecoration(
-            color: colorScheme.errorContainer,
-            shape: BoxShape.circle,
-          ),
-          child: Icon(
-            Icons.warning_amber_rounded,
-            color: colorScheme.onErrorContainer,
-            size: 28,
-          ),
-        ),
-        title: Text(
-          'Cancel Transfer?',
-          style: theme.textTheme.headlineSmall?.copyWith(
-            fontWeight: FontWeight.w800,
-          ),
-          textAlign: TextAlign.center,
-        ),
-        content: Text(
-          data.isParallel
-              ? 'Stop active transfers across all ${data.deviceGroups.length} devices? Partially received files will be discarded.'
-              : 'Stop the active transfer session? Partially received files will be discarded.',
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: colorScheme.onSurfaceVariant,
-          ),
-          textAlign: TextAlign.center,
-        ),
-        actions: [
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(false),
-                  child: const Text('Keep Going'),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: FilledButton(
-                  onPressed: () => Navigator.of(dialogContext).pop(true),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: colorScheme.error,
-                    foregroundColor: colorScheme.onError,
-                  ),
-                  child: const Text('Cancel Session'),
-                ),
-              ),
-            ],
-          ),
-        ],
+      builder: (dialogContext) => CancelTransferDialog(
+        isParallel: data.isParallel,
+        deviceCount: data.deviceGroups.length,
+        onKeepGoing: () => Navigator.of(dialogContext).pop(false),
+        onCancelSession: () => Navigator.of(dialogContext).pop(true),
       ),
     );
 

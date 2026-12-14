@@ -35,6 +35,7 @@ class DiscoveryService {
   static const Duration _nonceRetentionWindow = Duration(minutes: 3);
   static const Duration _announceInterval = Duration(milliseconds: 1500);
   static const Duration _staleDeviceThreshold = Duration(seconds: 12);
+  static const Duration _probedStaleThreshold = Duration(seconds: 30);
   static const Duration _broadcastTargetCacheTtl = Duration(seconds: 6);
 
   String _deviceBaseName;
@@ -61,8 +62,10 @@ class DiscoveryService {
   bool _fullPrivateMode = false;
   bool _running = false;
   Future<void>? _refreshInFlight;
+  Future<void>? _mdnsLifecycleFuture;
   Timer? _announceTimer;
   Timer? _pruneTimer;
+  Timer? _mdnsRecoveryTimer;
   final Map<String, DeviceModel> _devices = {};
   final Map<String, ({String ip, int discoveryPort, int listeningPort, DateTime at})>
       _knownPeerEndpoints = {};
@@ -137,6 +140,13 @@ class DiscoveryService {
 
     if (_socket != null) {
       _normalizeCachedDevices();
+      _ensureTimersRunning();
+      if (!Platform.isWindows &&
+          _broadcastingEnabled &&
+          !_fullPrivateMode &&
+          _mdnsDiscovery == null) {
+        unawaited(_startMdnsSerialized());
+      }
       return;
     }
 
@@ -154,13 +164,7 @@ class DiscoveryService {
       // Fire-and-forget: mDNS setup can take several real seconds (network
       // lookups, TLS cert refresh, native Bonjour startup), and it must not
       // delay the fast, simple UDP announce below, which doesn't need it.
-      unawaited(
-        _startMdns().catchError((e) {
-          if (kDebugMode) {
-            print('[DiscoveryService] Error starting mDNS: $e');
-          }
-        }),
-      );
+      unawaited(_startMdnsSerialized());
     }
 
     if (_socket != null && _running) {
@@ -173,19 +177,26 @@ class DiscoveryService {
         if (_running) _announce();
       }));
 
-      _announceTimer = Timer.periodic(
-        _announceInterval,
-        (_) {
-          if (_running) _announce();
-        },
-      );
-      _pruneTimer = Timer.periodic(
-        _announceInterval,
-        (_) {
-          if (_running) _pruneOfflineDevices();
-        },
-      );
+      _ensureTimersRunning();
     }
+  }
+
+  void _ensureTimersRunning() {
+    if (!_running || _socket == null) {
+      return;
+    }
+    _announceTimer ??= Timer.periodic(
+      _announceInterval,
+      (_) {
+        if (_running) _announce();
+      },
+    );
+    _pruneTimer ??= Timer.periodic(
+      _announceInterval,
+      (_) {
+        if (_running) _pruneOfflineDevices();
+      },
+    );
   }
 
   void configure({int? discoveryPort, int? listeningPort, bool? broadcastingEnabled, bool? fullPrivateMode}) {
@@ -231,12 +242,67 @@ class DiscoveryService {
     _announceTimer = null;
     _pruneTimer?.cancel();
     _pruneTimer = null;
+    _mdnsRecoveryTimer?.cancel();
+    _mdnsRecoveryTimer = null;
     await _socketSub?.cancel();
     _socketSub = null;
-    await _stopMdnsSafely();
+    await _runMdnsSerialized(_stopMdnsSafely);
     _resolvingServiceNames.clear();
     _socket?.close();
     _socket = null;
+  }
+
+  Future<void> _runMdnsSerialized(Future<void> Function() action) {
+    final previous = _mdnsLifecycleFuture ?? Future<void>.value();
+    final next = previous.catchError((_) {}).then((_) => action());
+    _mdnsLifecycleFuture = next.whenComplete(() {
+      if (identical(_mdnsLifecycleFuture, next)) {
+        _mdnsLifecycleFuture = null;
+      }
+    });
+    return next;
+  }
+
+  Future<void> _startMdnsSerialized() {
+    return _runMdnsSerialized(() async {
+      if (!_running || Platform.isWindows || _socket == null) {
+        return;
+      }
+      if (_mdnsDiscovery != null && _mdnsBroadcast != null) {
+        return;
+      }
+      await _startMdns();
+    });
+  }
+
+  Future<void> _restartMdnsSerialized() {
+    return _runMdnsSerialized(() async {
+      await _stopMdnsSafely();
+      _resolvingServiceNames.clear();
+      if (_running && !Platform.isWindows && _socket != null) {
+        await _startMdns();
+      }
+    });
+  }
+
+  void _scheduleMdnsRecovery() {
+    if (!_running ||
+        Platform.isWindows ||
+        !_broadcastingEnabled ||
+        _fullPrivateMode ||
+        _mdnsRecoveryTimer != null) {
+      return;
+    }
+    _mdnsRecoveryTimer = Timer(const Duration(seconds: 1), () {
+      _mdnsRecoveryTimer = null;
+      if (_running &&
+          !Platform.isWindows &&
+          _broadcastingEnabled &&
+          !_fullPrivateMode &&
+          _socket != null) {
+        unawaited(_restartMdnsSerialized());
+      }
+    });
   }
 
   /// Tears down the mDNS browser and advertiser without ever throwing.
@@ -286,6 +352,57 @@ class DiscoveryService {
     }
     _upsertDiscoveredDevice(key, device);
     _probedDeviceIds.add(key);
+  }
+
+  /// Currently tracked subnet-probed peers (excluding manual connections).
+  List<DeviceModel> get probedDevices => _devices.entries
+      .where(
+        (entry) =>
+            _probedDeviceIds.contains(entry.key) &&
+            !_manualDeviceIds.contains(entry.key),
+      )
+      .map((entry) => entry.value)
+      .toList(growable: false);
+
+  /// Updates an existing subnet-probed peer's details and freshness after a
+  /// direct TCP re-probe, without marking it as manual.
+  void upsertProbedDevice(DeviceModel device) {
+    final key = device.deviceId.trim().isEmpty ? device.ipAddress : device.deviceId.trim();
+    if (_manualDeviceIds.contains(key)) {
+      return;
+    }
+    final now = DateTime.now();
+    _upsertDiscoveredDevice(
+      key,
+      device.copyWith(isOnline: true, lastSeen: now),
+    );
+    final udpConfirmed = _udpConfirmedAddresses[key];
+    if (udpConfirmed == null ||
+        now.difference(udpConfirmed.at) > _staleDeviceThreshold) {
+      _probedDeviceIds.add(key);
+    }
+  }
+
+  /// Removes a subnet-probed peer when re-probing shows it is offline.
+  void removeProbedDevice(DeviceModel device) {
+    final key = device.deviceId.trim().isEmpty ? device.ipAddress : device.deviceId.trim();
+    if (!_probedDeviceIds.contains(key) || _manualDeviceIds.contains(key)) {
+      return;
+    }
+    _removeNonManualDevice(key);
+  }
+
+  bool _removeNonManualDevice(String key) {
+    final normalizedKey = key.trim();
+    if (normalizedKey.isEmpty || _manualDeviceIds.contains(normalizedKey)) {
+      return false;
+    }
+    _probedDeviceIds.remove(normalizedKey);
+    final removed = _devices.remove(normalizedKey) != null;
+    if (removed) {
+      _emitDevices();
+    }
+    return removed;
   }
 
   bool isManualDevice(DeviceModel device) {
@@ -345,8 +462,7 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _stopMdnsSafely();
-      await _startMdns();
+      await _restartMdnsSerialized();
     }
   }
 
@@ -358,8 +474,7 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _stopMdnsSafely();
-      await _startMdns();
+      await _restartMdnsSerialized();
     }
   }
 
@@ -375,8 +490,7 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _stopMdnsSafely();
-      await _startMdns();
+      await _restartMdnsSerialized();
     }
   }
 
@@ -398,8 +512,7 @@ class DiscoveryService {
 
     await _announce();
     if (!Platform.isWindows) {
-      await _stopMdnsSafely();
-      await _startMdns();
+      await _restartMdnsSerialized();
     }
   }
 
@@ -415,8 +528,7 @@ class DiscoveryService {
 
     await _announce();
     if (!Platform.isWindows) {
-      await _stopMdnsSafely();
-      await _startMdns();
+      await _restartMdnsSerialized();
     }
   }
 
@@ -433,8 +545,7 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _stopMdnsSafely();
-      await _startMdns();
+      await _restartMdnsSerialized();
     }
   }
 
@@ -457,34 +568,25 @@ class DiscoveryService {
       _normalizeCachedDevices();
       await _announce().timeout(const Duration(seconds: 2));
 
-      // Refresh Bonsoir discovery only on non-Apple platforms: tearing down
-      // NWBrowser while DNSServiceResolve is active can wedge bonsoir_darwin on
-      // iOS/macOS. UDP broadcast + unicast pings + probe recovery handle
-      // Apple platforms reliably without browser restarts.
-      if (!Platform.isWindows &&
-          !Platform.isIOS &&
-          !Platform.isMacOS &&
-          _mdnsDiscovery != null) {
-        try {
-          await _mdnsSub?.cancel();
-          _mdnsSub = null;
-          await _mdnsDiscovery?.stop().timeout(const Duration(seconds: 1));
-          _mdnsDiscovery = null;
-
-          // Restart discovery
-          _mdnsDiscovery = BonsoirDiscovery(type: '_dropnet._tcp');
-          await _mdnsDiscovery!.initialize().timeout(const Duration(seconds: 1));
-          _mdnsSub = _mdnsDiscovery!.eventStream?.listen(_onMdnsEvent);
-          await _mdnsDiscovery!.start().timeout(const Duration(seconds: 1));
-        } catch (_) {}
+      // Refresh Bonsoir discovery on non-Apple platforms, or recover it on
+      // Apple platforms if NWBrowser previously died/stopped. Avoid tearing
+      // down a healthy active browser mid-resolve on Apple platforms.
+      if (!Platform.isWindows && _broadcastingEnabled && !_fullPrivateMode) {
+        if (_mdnsDiscovery == null) {
+          unawaited(_startMdnsSerialized());
+        } else if (!Platform.isIOS && !Platform.isMacOS) {
+          try {
+            await _restartMdnsSerialized().timeout(const Duration(seconds: 3));
+          } catch (_) {}
+        }
       }
     } catch (_) {}
     _pruneOfflineDevices();
   }
 
-  /// Re-binds the UDP socket and re-announces after OS sleep/suspension (critical
-  /// on iOS, where backgrounding reclaims UDP descriptors silently without firing
-  /// Dart socket onDone/onError).
+  /// Re-binds the UDP socket, recovers mDNS, and prunes stale peers after OS
+  /// sleep/suspension (critical on iOS, where backgrounding reclaims UDP
+  /// descriptors silently and suspends NWBrowser/Bonjour).
   Future<void> ensureHealthyAfterResume() async {
     if (!_running) {
       await start();
@@ -494,7 +596,15 @@ class DiscoveryService {
     _lastIpCacheTime = null;
     _cachedBroadcastTargets = null;
     _broadcastTargetsCachedAt = null;
+    _pruneOfflineDevices();
     await _restartSocket();
+    if (!Platform.isWindows &&
+        _running &&
+        _broadcastingEnabled &&
+        !_fullPrivateMode &&
+        _socket != null) {
+      await _restartMdnsSerialized();
+    }
   }
 
   Future<void> _bindSocket() async {
@@ -586,7 +696,14 @@ class DiscoveryService {
       }
       await _bindSocket();
       if (_socket != null && _running) {
+        _ensureTimersRunning();
         await _announce();
+        if (!Platform.isWindows &&
+            _broadcastingEnabled &&
+            !_fullPrivateMode &&
+            _mdnsDiscovery == null) {
+          unawaited(_startMdnsSerialized());
+        }
       }
     } finally {
       _restartingSocket = false;
@@ -624,91 +741,142 @@ class DiscoveryService {
       try {
         final message = utf8.decode(datagram.data);
         final parsed = jsonDecode(message) as Map<String, dynamic>;
-        if (parsed['kind'] != 'dropnet_presence') {
-          continue;
-        }
-
-        final payloadMap = (parsed['payload'] as Map?)?.cast<String, dynamic>();
-        if (payloadMap == null) {
-          continue;
-        }
-
-        // Validate private mode status and ports
-        final peerPrivateMode = _parseBoolish(payloadMap['fullPrivateModeEnabled']);
-        final peerDiscoveryPort = (payloadMap['discoveryPort'] as num?)?.toInt();
-        final peerListeningPort = (payloadMap['port'] as num?)?.toInt();
-
-        if (peerPrivateMode != _fullPrivateMode) {
-          if (kDebugMode) {
-            print('[DiscoveryService] UDP Ignoring packet due to private mode mismatch. Peer: $peerPrivateMode, Local: $_fullPrivateMode');
-          }
-          continue;
-        }
-
-        if (_fullPrivateMode) {
-          if (peerDiscoveryPort != _discoveryPort || peerListeningPort != _listeningPort) {
-            if (kDebugMode) {
-              print('[DiscoveryService] UDP Ignoring packet in Private Mode due to port mismatch. '
-                  'Peer Discovery: $peerDiscoveryPort (expected $_discoveryPort), '
-                  'Peer Listening: $peerListeningPort (expected $_listeningPort)');
-            }
-            continue;
-          }
-        }
-
-        if (!_isPresenceSecurityValid(
-          payload: payloadMap,
-          parsedPacket: parsed,
-        )) {
-          continue;
-        }
-
-        if (_parseBoolish(payloadMap['pairingModeEnabled']) !=
-            _pairingModeEnabled) {
-          continue;
-        }
-
-        final incoming = DeviceModel.fromJson(payloadMap);
-        final incomingId = incoming.deviceId.trim();
-        if (incomingId.isNotEmpty && incomingId == _deviceId) {
-          continue;
-        }
-
-        final seenAt = DateTime.now();
-        final key = incomingId.isNotEmpty
-            ? incomingId
-            : datagram.address.address;
-
-        if (!incoming.isOnline) {
-          if (_devices.containsKey(key)) {
-            _devices.remove(key);
-            _emitDevices();
-          }
-          continue;
-        }
-
-        final previous = _devices[key];
-        _upsertDiscoveredDevice(
-          key,
-          incoming.copyWith(
-            ipAddress: datagram.address.address,
-            isOnline: true,
-            lastSeen: seenAt,
-          ),
-          fromUdp: true,
+        _processPresencePacket(
+          parsed: parsed,
+          senderAddress: datagram.address,
+          senderPort: datagram.port,
         );
-
-        final replyPort = peerDiscoveryPort ?? datagram.port;
-
-        if (_shouldReplyToPresence(
-          packet: parsed,
-          previous: previous,
-          senderAddress: datagram.address.address,
-          seenAt: seenAt,
-        )) {
-          unawaited(_replyToPresence(datagram.address, replyPort));
-        }
       } catch (_) {}
+    }
+  }
+
+  @visibleForTesting
+  void handlePresencePacketForTest({
+    required Map<String, dynamic> parsed,
+    required InternetAddress senderAddress,
+    int senderPort = 45454,
+  }) {
+    _processPresencePacket(
+      parsed: parsed,
+      senderAddress: senderAddress,
+      senderPort: senderPort,
+    );
+  }
+
+  @visibleForTesting
+  void handleMdnsEventForTest(BonsoirDiscoveryEvent event) {
+    _onMdnsEvent(event);
+  }
+
+  @visibleForTesting
+  Future<void> handleResolvedMdnsServiceForTest(BonsoirService service) {
+    return _handleResolvedServiceAsync(service);
+  }
+
+  @visibleForTesting
+  void upsertDiscoveredDeviceForTest(
+    String key,
+    DeviceModel device, {
+    bool fromUdp = false,
+  }) {
+    _upsertDiscoveredDevice(key, device, fromUdp: fromUdp);
+  }
+
+  @visibleForTesting
+  void pruneOfflineDevicesForTest() {
+    _pruneOfflineDevices();
+  }
+
+  void _processPresencePacket({
+    required Map<String, dynamic> parsed,
+    required InternetAddress senderAddress,
+    required int senderPort,
+  }) {
+    if (parsed['kind'] != 'dropnet_presence') {
+      return;
+    }
+
+    final payloadMap = (parsed['payload'] as Map?)?.cast<String, dynamic>();
+    if (payloadMap == null) {
+      return;
+    }
+
+    if (!_isPresenceSecurityValid(
+      payload: payloadMap,
+      parsedPacket: parsed,
+    )) {
+      return;
+    }
+
+    final incoming = DeviceModel.fromJson(payloadMap);
+    final incomingId = incoming.deviceId.trim();
+    if (incomingId.isNotEmpty && incomingId == _deviceId) {
+      return;
+    }
+
+    final seenAt = DateTime.now();
+    final key = incomingId.isNotEmpty
+        ? incomingId
+        : senderAddress.address;
+
+    // Validate private mode status, ports, and pairing mode; if an already
+    // known peer switched modes, remove it immediately rather than letting
+    // stale presence linger.
+    final peerPrivateMode = _parseBoolish(payloadMap['fullPrivateModeEnabled']);
+    final peerDiscoveryPort = (payloadMap['discoveryPort'] as num?)?.toInt();
+    final peerListeningPort = (payloadMap['port'] as num?)?.toInt();
+
+    if (peerPrivateMode != _fullPrivateMode) {
+      if (kDebugMode) {
+        print('[DiscoveryService] UDP Ignoring packet due to private mode mismatch. Peer: $peerPrivateMode, Local: $_fullPrivateMode');
+      }
+      _removeNonManualDevice(key);
+      return;
+    }
+
+    if (_fullPrivateMode) {
+      if (peerDiscoveryPort != _discoveryPort || peerListeningPort != _listeningPort) {
+        if (kDebugMode) {
+          print('[DiscoveryService] UDP Ignoring packet in Private Mode due to port mismatch. '
+              'Peer Discovery: $peerDiscoveryPort (expected $_discoveryPort), '
+              'Peer Listening: $peerListeningPort (expected $_listeningPort)');
+        }
+        _removeNonManualDevice(key);
+        return;
+      }
+    }
+
+    if (_parseBoolish(payloadMap['pairingModeEnabled']) !=
+        _pairingModeEnabled) {
+      _removeNonManualDevice(key);
+      return;
+    }
+
+    if (!incoming.isOnline) {
+      _removeNonManualDevice(key);
+      return;
+    }
+
+    final previous = _devices[key];
+    _upsertDiscoveredDevice(
+      key,
+      incoming.copyWith(
+        ipAddress: senderAddress.address,
+        isOnline: true,
+        lastSeen: seenAt,
+      ),
+      fromUdp: true,
+    );
+
+    final replyPort = peerDiscoveryPort ?? senderPort;
+
+    if (_shouldReplyToPresence(
+      packet: parsed,
+      previous: previous,
+      senderAddress: senderAddress.address,
+      seenAt: seenAt,
+    )) {
+      unawaited(_replyToPresence(senderAddress, replyPort));
     }
   }
 
@@ -831,7 +999,15 @@ class DiscoveryService {
 
       _mdnsDiscovery = BonsoirDiscovery(type: '_dropnet._tcp');
       await _mdnsDiscovery!.initialize().timeout(const Duration(seconds: 3));
-      _mdnsSub = _mdnsDiscovery!.eventStream?.listen(_onMdnsEvent);
+      _mdnsSub = _mdnsDiscovery!.eventStream?.listen(
+        _onMdnsEvent,
+        onError: (_) => _scheduleMdnsRecovery(),
+        onDone: () {
+          _mdnsDiscovery = null;
+          _mdnsSub = null;
+          _scheduleMdnsRecovery();
+        },
+      );
       await _mdnsDiscovery!.start().timeout(const Duration(seconds: 3));
       if (kDebugMode) {
         print('[DiscoveryService] mDNS Discovery browser started');
@@ -854,21 +1030,29 @@ class DiscoveryService {
   // and skipping a redundant resolve() call avoids ever triggering it.
   final Set<String> _resolvingServiceNames = {};
 
+  void _resolveMdnsService(BonsoirService service) {
+    final resolver = _mdnsDiscovery?.serviceResolver;
+    if (resolver == null) {
+      return;
+    }
+    final name = service.name;
+    if (!_resolvingServiceNames.add(name)) {
+      return;
+    }
+    // Safety net: if a resolve never fires a Resolved or Lost event at all
+    // (silent native failure, not just a slow one), don't block that
+    // service from ever being retried again.
+    unawaited(
+      Future<void>.delayed(const Duration(seconds: 10), () {
+        _resolvingServiceNames.remove(name);
+      }),
+    );
+    service.resolve(resolver);
+  }
+
   void _onMdnsEvent(BonsoirDiscoveryEvent event) {
     if (event is BonsoirDiscoveryServiceFoundEvent) {
-      final name = event.service.name;
-      if (!_resolvingServiceNames.add(name)) {
-        return;
-      }
-      // Safety net: if a resolve never fires a Resolved or Lost event at all
-      // (silent native failure, not just a slow one), don't block that
-      // service from ever being retried again.
-      unawaited(
-        Future<void>.delayed(const Duration(seconds: 10), () {
-          _resolvingServiceNames.remove(name);
-        }),
-      );
-      event.service.resolve(_mdnsDiscovery!.serviceResolver);
+      _resolveMdnsService(event.service);
       return;
     }
     if (event is BonsoirDiscoveryServiceResolvedEvent) {
@@ -878,6 +1062,29 @@ class DiscoveryService {
         return;
       }
       _handleResolvedServiceAsync(service);
+      return;
+    }
+    if (event is BonsoirDiscoveryServiceUpdatedEvent) {
+      final service = event.service;
+      _resolvingServiceNames.remove(service.name);
+      if (service.attributes['deviceId'] == _deviceId) {
+        return;
+      }
+      final hasHost =
+          service.hostAddresses.isNotEmpty ||
+          (service.hostname ?? '').trim().isNotEmpty;
+      if (service.port > 0 && hasHost) {
+        _handleResolvedServiceAsync(service);
+      } else {
+        _resolveMdnsService(service);
+      }
+      return;
+    }
+    if (event is BonsoirDiscoveryStoppedEvent) {
+      _resolvingServiceNames.clear();
+      _mdnsDiscovery = null;
+      _mdnsSub = null;
+      _scheduleMdnsRecovery();
       return;
     }
     if (event is BonsoirDiscoveryServiceLostEvent) {
@@ -895,9 +1102,7 @@ class DiscoveryService {
           }
         }
       }
-      if (targetKey == null ||
-          _manualDeviceIds.contains(targetKey) ||
-          _probedDeviceIds.contains(targetKey)) {
+      if (targetKey == null || _manualDeviceIds.contains(targetKey)) {
         return;
       }
       // Do not drop peers that were recently seen over UDP/unicast: Bonjour on
@@ -908,25 +1113,23 @@ class DiscoveryService {
           DateTime.now().difference(confirmed.at) <= _staleDeviceThreshold) {
         return;
       }
-      _devices.remove(targetKey);
-      _emitDevices();
+      _removeNonManualDevice(targetKey);
     }
   }
 
-  Future<void> _handleResolvedServiceAsync(dynamic service) async {
-    String host = service.host ?? '';
+  Future<void> _handleResolvedServiceAsync(BonsoirService service) async {
+    String host = (service.hostname ?? '').trim();
     try {
-      final dynamic dynService = service;
-      final List<dynamic>? addresses = dynService.hostAddresses;
-      if (addresses != null && addresses.isNotEmpty) {
+      final addresses = service.hostAddresses;
+      if (addresses.isNotEmpty) {
         final ip = await _pickReachablePeerAddress(
-          addresses.map((addr) => addr.toString().trim()).toList(),
+          addresses.map((addr) => addr.trim()).toList(),
         );
         if (ip.isNotEmpty) {
           host = ip;
         }
       } else {
-        final hostAddr = dynService.hostAddress?.toString().trim();
+        final hostAddr = service.hostAddress?.trim();
         if (hostAddr != null && hostAddr.isNotEmpty) {
           host = hostAddr;
         }
@@ -956,17 +1159,30 @@ class DiscoveryService {
       }
     }
 
-    // Validate private mode and custom ports on resolved mDNS service
+    final rawId = (service.attributes['deviceId']?.toString() ?? '').trim();
+    if (rawId == _deviceId) {
+      return;
+    }
+
+    // Validate private mode, custom ports, and pairing mode on resolved mDNS
+    // service; remove an existing non-manual peer immediately if it switched
+    // into an incompatible mode.
     final incomingPrivate = _parseBoolish(service.attributes['fullPrivateModeEnabled']);
     final incomingDiscoveryPort = int.tryParse(service.attributes['discoveryPort']?.toString() ?? '');
-    
+    final incomingPairingMode = _parseBoolish(
+      service.attributes['pairingModeEnabled'],
+    );
+
     if (incomingPrivate != _fullPrivateMode) {
       if (kDebugMode) {
         print('[DiscoveryService] Ignoring resolved mDNS service due to private mode mismatch. Peer: $incomingPrivate, Local: $_fullPrivateMode');
       }
+      if (rawId.isNotEmpty) {
+        _removeNonManualDevice(rawId);
+      }
       return;
     }
-    
+
     if (_fullPrivateMode) {
       if (incomingDiscoveryPort != _discoveryPort || service.port != _listeningPort) {
         if (kDebugMode) {
@@ -974,8 +1190,18 @@ class DiscoveryService {
               'Peer Discovery: $incomingDiscoveryPort (expected $_discoveryPort), '
               'Peer Listening: ${service.port} (expected $_listeningPort)');
         }
+        if (rawId.isNotEmpty) {
+          _removeNonManualDevice(rawId);
+        }
         return;
       }
+    }
+
+    if (incomingPairingMode != _pairingModeEnabled) {
+      if (rawId.isNotEmpty) {
+        _removeNonManualDevice(rawId);
+      }
+      return;
     }
 
     final type = service.attributes['deviceType'] ?? DeviceType.other.name;
@@ -991,13 +1217,6 @@ class DiscoveryService {
     if (tlsCertificateSha256.isEmpty) {
       return;
     }
-    final incomingPairingMode = _parseBoolish(
-      service.attributes['pairingModeEnabled'],
-    );
-    if (incomingPairingMode != _pairingModeEnabled) {
-      return;
-    }
-    final rawId = (service.attributes['deviceId']?.toString() ?? '').trim();
     final resolvedId = rawId.isNotEmpty ? rawId : host;
     if (resolvedId == _deviceId) {
       return;
@@ -1204,17 +1423,20 @@ class DiscoveryService {
     final remove = <String>[];
     for (final entry in _devices.entries) {
       // Never prune manually-added devices — they persist until app restart
-      // or they are discovered via normal UDP/mDNS (which keeps lastSeen fresh)
-      if (_manualDeviceIds.contains(entry.key) ||
-          _probedDeviceIds.contains(entry.key)) {
+      // or explicit disconnect.
+      if (_manualDeviceIds.contains(entry.key)) {
         continue;
       }
-      if (now.difference(entry.value.lastSeen) > _staleDeviceThreshold) {
+      final threshold = _probedDeviceIds.contains(entry.key)
+          ? _probedStaleThreshold
+          : _staleDeviceThreshold;
+      if (now.difference(entry.value.lastSeen) > threshold) {
         remove.add(entry.key);
       }
     }
     for (final id in remove) {
       _devices.remove(id);
+      _probedDeviceIds.remove(id);
     }
     if (remove.isNotEmpty) {
       _emitDevices();
@@ -1317,8 +1539,7 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _stopMdnsSafely();
-      await _startMdns();
+      await _restartMdnsSerialized();
     }
   }
 
@@ -1473,9 +1694,11 @@ class DiscoveryService {
     _announceTimer = null;
     _pruneTimer?.cancel();
     _pruneTimer = null;
+    _mdnsRecoveryTimer?.cancel();
+    _mdnsRecoveryTimer = null;
     await _socketSub?.cancel();
     _socketSub = null;
-    await _stopMdnsSafely();
+    await _runMdnsSerialized(_stopMdnsSafely);
     _socket?.close();
     _socket = null;
     await _devicesController.close();

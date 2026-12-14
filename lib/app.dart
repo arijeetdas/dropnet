@@ -33,6 +33,7 @@ import 'features/settings/private_networks_screen.dart';
 import 'features/transfers/active_transfers_screen.dart';
 import 'features/transfers/transfer_session_screen.dart';
 import 'features/web_mode/web_mode_screen.dart';
+import 'features/web_mode/widgets/web_peer_connect_view.dart';
 import 'features/onboarding/welcome_screen.dart';
 import 'features/onboarding/permission_screen.dart';
 import 'widgets/adaptive_nav_scaffold.dart';
@@ -1620,115 +1621,28 @@ class _DropNetAppState extends ConsumerState<DropNetApp> {
       _scheduleWebPeerDialogRetry(request.id);
       return;
     }
-    final theme = Theme.of(dialogContext);
-    final colorScheme = theme.colorScheme;
 
-    final approved = await showDropNetDialog<bool>(
+    final approved = await showInstantDialog<bool>(
       context: dialogContext,
-      builder: (context) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
-        backgroundColor: colorScheme.surface,
-        surfaceTintColor: Colors.transparent,
-        titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 12),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 24),
-        actionsPadding: const EdgeInsets.fromLTRB(24, 16, 24, 22),
-        icon: Container(
-          width: 56,
-          height: 56,
-          decoration: BoxDecoration(
-            color: colorScheme.secondaryContainer,
-            borderRadius: BorderRadius.circular(18),
-          ),
-          child: Icon(
-            Icons.language_rounded,
-            color: colorScheme.onSecondaryContainer,
-            size: 28,
-          ),
-        ),
-        title: Text(
-          'Allow browser connection?',
-          style: theme.textTheme.titleLarge?.copyWith(
-            fontWeight: FontWeight.w800,
-            color: colorScheme.onSurface,
-          ),
-          textAlign: TextAlign.center,
-        ),
-        content: Container(
-          width: 340,
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: colorScheme.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(
-              color: colorScheme.outlineVariant.withValues(alpha: 0.4),
-            ),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                request.name,
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'IP: ${request.ip}  •  HTTPS Web Portal',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                'Granting access lets this browser send and receive files during the active Web Portal session.',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                  height: 1.35,
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: () => Navigator.of(context).pop(false),
-                  style: OutlinedButton.styleFrom(
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
-                  child: const Text(
-                    'Reject',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: FilledButton(
-                  onPressed: () => Navigator.of(context).pop(true),
-                  style: FilledButton.styleFrom(
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
-                  child: const Text(
-                    'Connect',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
+      useSafeArea: false,
+      builder: (context) {
+        final width = MediaQuery.sizeOf(context).width;
+        final isDesktop = width >= WebPeerConnectView.desktopBreakpoint;
+        final view = WebPeerConnectView(
+          request: request,
+          onAccept: () => Navigator.of(context).pop(true),
+          onReject: () => Navigator.of(context).pop(false),
+        );
+        return PopScope(
+          canPop: false,
+          child: isDesktop
+              ? Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: view,
+                )
+              : view,
+        );
+      },
     );
     if (!mounted) return;
     if (approved == null) {

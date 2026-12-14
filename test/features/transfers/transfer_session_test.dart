@@ -1,6 +1,7 @@
 import 'package:dropnet/core/state/app_state.dart';
 import 'package:dropnet/features/transfers/transfer_session_presenter.dart';
 import 'package:dropnet/features/transfers/transfer_session_screen.dart';
+import 'package:dropnet/features/transfers/widgets/cancel_transfer_dialog.dart';
 import 'package:dropnet/features/transfers/widgets/transfer_session_view.dart';
 import 'package:dropnet/models/transfer_model.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -298,6 +299,42 @@ void main() {
       await tester.pump();
       expect(find.text('Transfer Complete'), findsOneWidget);
       expect(find.text('Finish Session'), findsOneWidget);
+    });
+
+    testWidgets('CancelTransferDialog renders fixed-size buttons on mobile and desktop', (tester) async {
+      var keptGoing = 0;
+      var cancelled = 0;
+
+      for (final size in const [Size(412, 892), Size(1280, 800)]) {
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.indigo),
+            home: Scaffold(
+              body: CancelTransferDialog(
+                isParallel: false,
+                deviceCount: 1,
+                onKeepGoing: () => keptGoing++,
+                onCancelSession: () => cancelled++,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final keepSize = tester.getSize(find.byType(OutlinedButton));
+        final cancelSize = tester.getSize(find.byType(FilledButton));
+        expect(keepSize, CancelTransferDialog.buttonSize);
+        expect(cancelSize, CancelTransferDialog.buttonSize);
+        expect(tester.takeException(), isNull);
+      }
+
+      await tester.tap(find.text('Keep Going'));
+      expect(keptGoing, 1);
+      await tester.tap(find.text('Cancel Session'));
+      expect(cancelled, 1);
+
+      await tester.binding.setSurfaceSize(null);
     });
   });
 }
