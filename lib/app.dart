@@ -1466,6 +1466,7 @@ class _DropNetAppState extends ConsumerState<DropNetApp> {
       _incomingPumpScheduled = false;
       _pumpIncomingRequestModal();
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   Future<void> _pumpIncomingRequestModal() async {

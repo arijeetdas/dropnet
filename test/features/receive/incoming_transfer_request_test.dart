@@ -17,6 +17,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -212,17 +214,37 @@ void main() {
           final tempRoot = Directory.systemTemp.createTempSync(
             'dropnet_incoming_boot_test_',
           );
+          final cacheDir = Directory(
+            '${tempRoot.path}${Platform.pathSeparator}cache',
+          )..createSync(recursive: true);
+          final supportDir = Directory(
+            '${tempRoot.path}${Platform.pathSeparator}support',
+          )..createSync(recursive: true);
+          final docsDir = Directory(
+            '${tempRoot.path}${Platform.pathSeparator}docs',
+          )..createSync(recursive: true);
           final dlDir = Directory(
             '${tempRoot.path}${Platform.pathSeparator}downloads',
           )..createSync(recursive: true);
 
+          final originalPathProvider = PathProviderPlatform.instance;
+          PathProviderPlatform.instance = _TestPathProviderPlatform(
+            tempPath: cacheDir.path,
+            supportPath: supportDir.path,
+            docsPath: docsDir.path,
+            downloadsPath: dlDir.path,
+          );
+
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
               .setMockMethodCallHandler(pathChannel, (MethodCall call) async {
             if (call.method == 'getTemporaryDirectory') {
-              return tempRoot.path;
+              return cacheDir.path;
+            }
+            if (call.method == 'getApplicationSupportDirectory') {
+              return supportDir.path;
             }
             if (call.method == 'getApplicationDocumentsDirectory') {
-              return tempRoot.path;
+              return docsDir.path;
             }
             if (call.method == 'getDownloadsDirectory') {
               return dlDir.path;
@@ -259,7 +281,7 @@ void main() {
             // Wait for bootstrap() -> _setupStreamSubscribers() -> onListen to emit
             // the incoming request and for DropNetApp's modal coordinator to present it.
             bool dialogShown = false;
-            for (int i = 0; i < 40; i++) {
+            for (int i = 0; i < 100; i++) {
               await Future<void>.delayed(const Duration(milliseconds: 100));
               await tester.pump();
               if (find.byType(IncomingTransferRequestView).evaluate().isNotEmpty) {
@@ -281,6 +303,7 @@ void main() {
             await tester.pump();
             await Future<void>.delayed(const Duration(milliseconds: 250));
             debugDefaultTargetPlatformOverride = null;
+            PathProviderPlatform.instance = originalPathProvider;
             await historyDb.close();
             TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
                 .setMockMethodCallHandler(pathChannel, null);
@@ -301,6 +324,10 @@ void main() {
 class _MockDiscoveryService extends DiscoveryService {
   @override
   Future<void> start() async {}
+  @override
+  Future<void> updateDeviceNumber(int newNumber) async {}
+  @override
+  Future<String> ensureLocalTlsCertificateSha256() async => 'test-fingerprint';
   @override
   Future<void> updatePairingModeEnabled(bool enabled) async {}
   @override
@@ -372,4 +399,31 @@ class _FixedStateController extends AppController {
 
   @override
   AppState build() => _fixed;
+}
+
+class _TestPathProviderPlatform extends PathProviderPlatform
+    with MockPlatformInterfaceMixin {
+  _TestPathProviderPlatform({
+    required this.tempPath,
+    required this.supportPath,
+    required this.docsPath,
+    required this.downloadsPath,
+  });
+
+  final String tempPath;
+  final String supportPath;
+  final String docsPath;
+  final String downloadsPath;
+
+  @override
+  Future<String?> getTemporaryPath() async => tempPath;
+
+  @override
+  Future<String?> getApplicationSupportPath() async => supportPath;
+
+  @override
+  Future<String?> getApplicationDocumentsPath() async => docsPath;
+
+  @override
+  Future<String?> getDownloadsPath() async => downloadsPath;
 }

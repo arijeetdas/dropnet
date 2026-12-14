@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:dropnet/app.dart';
 import 'package:dropnet/core/state/app_state.dart';
@@ -16,6 +18,10 @@ import 'package:dropnet/models/transfer_model.dart';
 class MockDiscoveryService extends DiscoveryService {
   @override
   Future<void> start() async {}
+  @override
+  Future<void> updateDeviceNumber(int newNumber) async {}
+  @override
+  Future<String> ensureLocalTlsCertificateSha256() async => 'mock-fingerprint';
   @override
   Future<void> updatePairingModeEnabled(bool enabled) async {}
   @override
@@ -64,27 +70,48 @@ void main() {
   const MethodChannel channel = MethodChannel('plugins.flutter.io/path_provider');
   
   late Directory tempRoot;
+  late PathProviderPlatform originalPathProvider;
 
   setUpAll(() {
     tempRoot = Directory.systemTemp.createTempSync('dropnet_dialog_test_');
     final tempDir = Directory('${tempRoot.path}${Platform.pathSeparator}temp')
       ..createSync(recursive: true);
+    final supportDir = Directory(
+      '${tempRoot.path}${Platform.pathSeparator}support',
+    )..createSync(recursive: true);
+    final docsDir = Directory(
+      '${tempRoot.path}${Platform.pathSeparator}documents',
+    )..createSync(recursive: true);
+    final downloadsDir = Directory(
+      '${tempRoot.path}${Platform.pathSeparator}downloads',
+    )..createSync(recursive: true);
+    originalPathProvider = PathProviderPlatform.instance;
+    PathProviderPlatform.instance = _DialogPathProviderPlatform(
+      tempPath: tempDir.path,
+      supportPath: supportDir.path,
+      docsPath: docsDir.path,
+      downloadsPath: downloadsDir.path,
+    );
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (MethodCall methodCall) async {
       if (methodCall.method == 'getTemporaryDirectory') {
         return tempDir.path;
       }
+      if (methodCall.method == 'getApplicationSupportDirectory') {
+        return supportDir.path;
+      }
       if (methodCall.method == 'getApplicationDocumentsDirectory') {
-        return '${tempRoot.path}${Platform.pathSeparator}documents';
+        return docsDir.path;
       }
       if (methodCall.method == 'getDownloadsDirectory') {
-        return '${tempRoot.path}${Platform.pathSeparator}downloads';
+        return downloadsDir.path;
       }
       return null;
     });
   });
 
   tearDownAll(() {
+    PathProviderPlatform.instance = originalPathProvider;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
     if (tempRoot.existsSync()) {
@@ -175,4 +202,31 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
   });
+}
+
+class _DialogPathProviderPlatform extends PathProviderPlatform
+    with MockPlatformInterfaceMixin {
+  _DialogPathProviderPlatform({
+    required this.tempPath,
+    required this.supportPath,
+    required this.docsPath,
+    required this.downloadsPath,
+  });
+
+  final String tempPath;
+  final String supportPath;
+  final String docsPath;
+  final String downloadsPath;
+
+  @override
+  Future<String?> getTemporaryPath() async => tempPath;
+
+  @override
+  Future<String?> getApplicationSupportPath() async => supportPath;
+
+  @override
+  Future<String?> getApplicationDocumentsPath() async => docsPath;
+
+  @override
+  Future<String?> getDownloadsPath() async => downloadsPath;
 }
