@@ -1,5 +1,5 @@
 import 'dart:ui';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Shows an ultra-premium Material 3 Expressive dialog featuring:
 /// - Smooth scale-and-fade scale transition

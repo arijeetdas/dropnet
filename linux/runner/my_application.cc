@@ -1,5 +1,6 @@
 #include "my_application.h"
 
+#include <dlfcn.h>
 #include <flutter_linux/flutter_linux.h>
 #include <string.h>
 #ifdef GDK_WINDOWING_X11
@@ -144,6 +145,30 @@ static void my_application_activate(GApplication* application) {
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
+
+  // The Linux embedder now enables Impeller (OpenGL ES backend) by default.
+  // That backend still renders incorrectly on many Linux GPU stacks (Mesa,
+  // NVIDIA proprietary, VMs, hybrid laptops): flickering, torn/garbled
+  // regions, black or stale frames, and broken BackdropFilter blurs, which
+  // DropNet uses heavily. Use the mature Skia/OpenGL renderer instead.
+  // FLUTTER_ENGINE_SWITCHES is ignored in release builds, so this has to be
+  // decided here. DROPNET_ENABLE_IMPELLER=1 opts back in for testing; the
+  // engine's own FLUTTER_LINUX_RENDERER=software remains a last-resort
+  // fallback for machines without working OpenGL.
+  const gchar* impeller_opt_in = g_getenv("DROPNET_ENABLE_IMPELLER");
+  const gboolean enable_impeller =
+      impeller_opt_in != nullptr &&
+      (g_strcmp0(impeller_opt_in, "1") == 0 ||
+       g_ascii_strcasecmp(impeller_opt_in, "true") == 0);
+  // fl_dart_project_set_enable_impeller() only exists in newer engines (the
+  // ones that default Impeller on). Resolve it at runtime so the runner still
+  // builds and runs against older Flutter SDKs, which already default to Skia.
+  using SetEnableImpellerFn = void (*)(FlDartProject*, gboolean);
+  auto set_enable_impeller = reinterpret_cast<SetEnableImpellerFn>(
+      dlsym(RTLD_DEFAULT, "fl_dart_project_set_enable_impeller"));
+  if (set_enable_impeller != nullptr) {
+    set_enable_impeller(project, enable_impeller);
+  }
 
   FlView* view = fl_view_new(project);
   GdkRGBA background_color;

@@ -11,8 +11,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Flutter-v3.19%2B-02569B?style=for-the-badge&logo=flutter&logoColor=white" alt="Flutter" />
-  <img src="https://img.shields.io/badge/Dart-v3.10%2B-0175C2?style=for-the-badge&logo=dart&logoColor=white" alt="Dart" />
+  <img src="https://img.shields.io/badge/Flutter-v3.50%2B-02569B?style=for-the-badge&logo=flutter&logoColor=white" alt="Flutter" />
+  <img src="https://img.shields.io/badge/Dart-v3.14%2B-0175C2?style=for-the-badge&logo=dart&logoColor=white" alt="Dart" />
   <img src="https://img.shields.io/badge/Architecture-Clean%20Architecture-009688?style=for-the-badge" alt="Clean Architecture" />
   <img src="https://img.shields.io/badge/UI/UX-Material%203%20Expressive-f39c12?style=for-the-badge" alt="Material 3" />
   <img src="https://img.shields.io/badge/Platform-Cross%20Platform-blueviolet?style=for-the-badge" alt="Platform" />
@@ -40,30 +40,30 @@ DropNet operates entirely within a Local Area Network, demonstrating how low-lev
 ### 1. Hybrid Network Discovery (mDNS & UDP Broadcasts)
 Establishing peer-to-peer relationships on local subnets requires solid discovery logic. Because local subnets have diverse firewall layouts, DropNet employs a redundant, dual-channel presence daemon:
 *   **mDNS Channel (Multicast):** On supportive runtimes, DropNet uses multicast DNS records via **Bonsoir** to announce and resolve service records over multicast address `224.0.0.251:5353`.
-*   **UDP Fallback Socket (Unicast/Broadcast):** To bypass aggressive desktop sandbox rules (like Windows firewall policies), DropNet runs a concurrent socket listener using `RawDatagramSocket` on port `45454`. It broadcasts structured, cryptographically hashed JSON presence records to `255.255.255.255`.
-*   **Presence Lifecycle:** Discovered peers are held in an in-memory registry. A continuous background prune daemon sweeps the table every 3 seconds, removing nodes that have not refreshed their heartbeat within a 12-second clock-skew window.
+*   **UDP Fallback Socket (Unicast/Broadcast):** To bypass aggressive desktop sandbox rules (like Windows firewall policies), DropNet runs a concurrent socket listener using `RawDatagramSocket` on port `45454`. It broadcasts structured, cryptographically signed JSON presence records to `255.255.255.255` alongside unicast refreshes to known peer endpoints and targeted local subnet probes when needed.
+*   **Presence Lifecycle:** Discovered peers are held in an in-memory registry. A continuous background prune daemon sweeps the table every 1.5 seconds, removing nodes that have not refreshed their heartbeat within a 12-second staleness window while shielding recently UDP-verified peers from transient mDNS drops.
 
 ### 2. Encrypted Transmission Pipe & Custom Binary Framing
-Once peers agree to a transfer, DropNet spins up a raw `SecureServerSocket` binding dynamically over port `45455`.
-*   **Packet Fragmentation Mitigation:** Because TCP streams are continuous byte pipes with no native boundary indicators, reading raw JSON headers directly can result in fragmentation failures. To resolve this, DropNet implements a custom binary framing protocol:
+Once peers agree to a transfer, DropNet accepts TCP connections on port `45455` and immediately upgrades each socket into a pinned **TLS 1.3** stream (`SecureServerSocket.secure` / `SecureSocket.secure`).
+*   **Protocol v4 Streaming & v3 Fallback:** Protocol v4 streams **1MB default chunks** natively over the verified TLS 1.3 pipe with a whole-file SHA-256 integrity trailer and receiver-paced `progress_ack` flow control, keeping throughput saturated while synchronizing sender and receiver progress. For backwards compatibility with v3 peers, DropNet automatically falls back to ephemeral P-256 ECDH key agreement with AES-CBC-256 chunk framing:
     ```
-    ┌─────────────────────────┬─────────────────────────┬─────────────────────────┬─────────────────────────┐
-    │  Frame Length (4 Bytes) │     IV (16 Bytes)       │  SHA-256 Hash (32 Bytes)│ Ciphertext (Variable)   │
-    │  (Big-Endian uint32)    │   (AES Initial Vector)  │   (Plaintext Integrity) │  (Encrypted Payload)    │
-    └─────────────────────────┴─────────────────────────┴─────────────────────────┴─────────────────────────┘
+    ┌──────────────────┬──────────────────┬─────────────────────────┬─────────────────────────┐
+    │  Tag + Frame Len │     IV (16 Bytes)│  SHA-256 Hash (32 Bytes)│ Payload (Chunk/Trailer) │
+    │  (Binary Header) │   (v3 AES-CBC)   │   (Chunk / Whole-File)  │  (TLS 1.3 or AES-CBC)   │
+    └──────────────────┴──────────────────┴─────────────────────────┴─────────────────────────┘
     ```
-*   **Flow Control:** Files are read and written sequentially in optimized **64KB byte chunks**. This prevents massive file payloads from overwhelming device memory, keeping buffer thresholds stable.
+*   **Flow Control & Parallel Sessions:** Multi-file sessions fan out up to **3 concurrent file streams** after initial receiver approval, using receiver `progress_ack` windows and bounded write queues to keep disk and socket memory usage stable.
 
 ### 3. Asynchronous Concurrency & Thread Isolation
-Dart operates on a single-threaded **Event Loop** architecture. Performing high-throughput disk reads, SHA-256 integrity hashing, and cryptographic decryption on the main loop would immediately starve the graphics pipeline, resulting in noticeable UI frame drops.
+Dart operates on a single-threaded **Event Loop** architecture. Performing high-throughput disk reads, SHA-256 integrity hashing, and cryptographic operations on the main loop would starve the graphics pipeline and cause UI frame drops.
 *   **Non-blocking I/O:** Sockets utilize low-level OS multiplexers (like `epoll` on Linux/Android and `kqueue` on iOS/macOS) to process events asynchronously without blocking execution.
-*   **Multi-Threaded Isolates:** Heavy CPU computations—such as dynamic ZIP packaging, high-speed disk writes, and large block AES cryptosystems—are dynamically offloaded to dedicated Dart **Isolates**. These isolates run on separate OS threads with independent memory heaps, communicating back to the main UI thread via message passing (`SendPort`/`ReceivePort`).
+*   **Multi-Threaded Isolates:** Heavy CPU computations—such as RSA/X.509 certificate generation, AES-CBC-256 encryption/decryption, and SHA-256 hashing (`CryptoIsolatePool`)—are offloaded to dedicated Dart **Isolates** running on separate OS threads with independent memory heaps, communicating with the main UI thread via message passing (`SendPort`/`ReceivePort`).
 
 ### 4. Zero-Trust Security & Trust Framework
 To guarantee absolute immunity from local eavesdropping or malicious client spoofing, DropNet enforces a decentralized trust framework:
-*   **Dynamic TLS on LAN:** On boot, the `LocalTlsCertificateService` generates an ephemeral 2048-bit RSA key pair and a self-signed X.509 certificate specifying dynamic Subject Alternative Names (SANs) bound to the device's current active local network adapters.
+*   **Dynamic TLS on LAN:** `LocalTlsCertificateService` maintains a persistent 2048-bit RSA transfer identity certificate (so peer trust and pairings survive restarts) alongside a separate `webServer` TLS certificate whose Subject Alternative Names (SANs) update dynamically with the active LAN IP.
 *   **Fingerprint Pinning:** During the initial discovery exchange, peers advertise the SHA-256 fingerprint of their local X.509 certificate. When a socket connection is formed, the app intercepts the TLS handshake and programmatically verifies the peer's certificate against the advertised fingerprint. Mismatched connections are terminated instantly.
-*   **Zero-Trust Pairing Codes:** Establishing trusted pairings utilizes a 6-digit interactive challenge code. Once verified, files are encrypted with **AES-CBC-256** using an ephemeral session key wrapped securely and transmitted via the TLS-secured socket.
+*   **Zero-Trust Pairing Codes:** Establishing trusted pairings utilizes a 6-digit interactive challenge code. Once verified, Protocol v4 streams directly over the pinned **TLS 1.3** channel with SHA-256 integrity verification, while legacy v3 peers automatically use **AES-CBC-256** with an ephemeral P-256 ECDH-derived session key.
 
 ### 5. Finite State Machine (FSM) Lifecycle
 State changes follow a rigorous, mathematical state machine. Decoupled from visual render trees, it prevents race conditions (e.g., trying to write to a closed socket):
@@ -142,41 +142,45 @@ The codebase follows Clean Architecture principles, ensuring strict separation o
 ```
 lib/
 ├── core/
-│   ├── encryption/      # AES-256 chunk-level encryption, IV generation, key-wrapping
-│   ├── networking/      # Socket Services, Web Shelf Servers, Discovery Engines
-│   ├── platform/        # Native MethodChannels, MediaStore APIs, SAF filesystems
+│   ├── encryption/      # AES-256 chunk encryption fallback, ECDH key-wrapping
+│   ├── networking/      # TLS Socket Services, Web Shelf Servers, Discovery Engines, Crypto Isolates
+│   ├── platform/        # Native MethodChannels, MediaStore APIs, SAF filesystems, Share Intent
 │   ├── security/        # 2048-bit RSA self-signed TLS generation, certificate validation
 │   ├── state/           # AppState structures and Riverpod state controllers
-│   └── utils/           # Platform normalizers, dialog generators, theme seeding
+│   ├── storage/         # Persistent SQLite transfer history database (sqflite / sqflite_common_ffi)
+│   └── utils/           # Platform normalizers, dialog generators, cache cleanup, theme seeding
 ├── features/
 │   ├── analytics/       # Storage analytics and historical transfer speeds
-│   ├── history/         # Transfer logs database (history listings)
+│   ├── history/         # SQLite-backed sent & received transfer history views
 │   ├── home/            # Core shell containing navigation scaffolding
 │   ├── onboarding/      # Welcome flow and OS runtime permission handshakes
-│   ├── receive/         # Redesigned animated sonar, local IP displays, incoming queue
+│   ├── receive/         # Animated sonar, local IP displays, shared incoming request screens
 │   ├── send/            # Discovered devices radar, multi-file payload buffers
 │   ├── settings/        # Dynamic colors, quick save modes, CPU ABI footer
+│   ├── transfers/       # Unified sending, receiving, and parallel session progress screens
 │   └── web_mode/        # Shelf micro-server console & QR dialogs
 ├── models/              # Immutable data models representing peers, transfers, and system logs
 └── widgets/             # High-fidelity shared widgets (Expressive dialogs, progress bars)
 ```
 
 ### 🔍 Key Implementation Files:
-*   [tcp_transfer_service.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/tcp_transfer_service.dart) - Handles all TLS sockets, dynamic file streaming, and chunk framing.
-*   [discovery_service.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/discovery_service.dart) - Manages UDP presence broadcasts and mDNS Bonsoir records.
+*   [tcp_transfer_service.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/tcp_transfer_service.dart) - Handles all TLS sockets, Protocol v4 streaming, parallel sessions, and v3 fallback framing.
+*   [transfer_crypto_isolate.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/transfer_crypto_isolate.dart) - Persistent background isolate pool offloading chunk encryption, decryption, and hashing.
+*   [discovery_service.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/discovery_service.dart) - Manages UDP presence broadcasts/unicast refreshes and mDNS Bonsoir records.
 *   [local_tls_certificate_service.dart](file:///d:/flutter_projects/dropnet/lib/core/security/local_tls_certificate_service.dart) - Generates self-signed certificates with dynamic Subject Alternative Names (SANs).
 *   [web_server_service.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/web_server_service.dart) - Houses the embedded web share server and PIN/cookie authorization.
+*   [history_database_service.dart](file:///d:/flutter_projects/dropnet/lib/core/storage/history_database_service.dart) - Persists sent and received transfer logs locally via SQLite.
 *   [app_state.dart](file:///d:/flutter_projects/dropnet/lib/core/state/app_state.dart) - Unified Riverpod notifier orchestrating the core lifecycle.
 *   [settings_screen.dart](file:///d:/flutter_projects/dropnet/lib/features/settings/settings_screen.dart) - Features settings, Quick Save modes, and native CPU ABI details.
 *   [receive_screen.dart](file:///d:/flutter_projects/dropnet/lib/features/receive/receive_screen.dart) - Contains the redesigned sonar pulse, manufacturer details, and local IP diagnostics.
-*   [MainActivity.kt](file:///d:/flutter_projects/dropnet/android/app/src/main/kotlin/com/dropnet/MainActivity.kt) - Houses the native Kotlin Platform MethodChannel to detect target architecture APK builds.
+*   [MainActivity.kt](file:///d:/flutter_projects/dropnet/android/app/src/main/kotlin/com/dropnet/MainActivity.kt) - Houses native Kotlin MethodChannels for Android storage, MediaStore, SAF, Share Intent, and APK inspection.
 
 ---
 
 ## 📦 Getting Started & Build Instructions
 
 ### Prerequisites
-- [Flutter SDK](https://docs.flutter.dev/get-started/install) (v3.19+ recommended)
+- [Flutter SDK](https://docs.flutter.dev/get-started/install) (v3.50+ recommended)
 - [Dart SDK](https://dart.dev/get-started)
 - Git
 

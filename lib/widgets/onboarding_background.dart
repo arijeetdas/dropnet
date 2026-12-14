@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// A full-screen animated blob background inspired by the Google Pixel setup
 /// experience.  All colors are sourced from the ambient [ColorScheme] so they

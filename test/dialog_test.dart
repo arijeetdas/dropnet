@@ -1,5 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -61,17 +63,22 @@ void main() {
   // Set up mock method channel for path_provider
   const MethodChannel channel = MethodChannel('plugins.flutter.io/path_provider');
   
+  late Directory tempRoot;
+
   setUpAll(() {
+    tempRoot = Directory.systemTemp.createTempSync('dropnet_dialog_test_');
+    final tempDir = Directory('${tempRoot.path}${Platform.pathSeparator}temp')
+      ..createSync(recursive: true);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (MethodCall methodCall) async {
       if (methodCall.method == 'getTemporaryDirectory') {
-        return '/tmp';
+        return tempDir.path;
       }
       if (methodCall.method == 'getApplicationDocumentsDirectory') {
-        return '/tmp/documents';
+        return '${tempRoot.path}${Platform.pathSeparator}documents';
       }
       if (methodCall.method == 'getDownloadsDirectory') {
-        return '/tmp/downloads';
+        return '${tempRoot.path}${Platform.pathSeparator}downloads';
       }
       return null;
     });
@@ -80,6 +87,9 @@ void main() {
   tearDownAll(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
+    if (tempRoot.existsSync()) {
+      tempRoot.deleteSync(recursive: true);
+    }
   });
 
   testWidgets('iOS/macOS flow - open text dialog, enter text, and add', (WidgetTester tester) async {
@@ -149,8 +159,18 @@ void main() {
       // Verify dialog is dismissed
       expect(find.text('Add text'), findsNothing);
 
-      // Verify the text is added
-      expect(find.textContaining('dropnet_text'), findsOneWidget);
+      // Verify the text is added (poll briefly for async temp file write & state update)
+      var foundTextFile = find.textContaining('dropnet_text').evaluate().isNotEmpty;
+      for (int i = 0; i < 20 && !foundTextFile; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await tester.pump();
+        foundTextFile = find.textContaining('dropnet_text').evaluate().isNotEmpty;
+      }
+      expect(
+        find.textContaining('dropnet_text'),
+        findsOneWidget,
+        reason: 'Selected text file was not rendered in SendFilesScreen.',
+      );
 
       debugDefaultTargetPlatformOverride = null;
     });

@@ -16,9 +16,19 @@ void main() {
   ];
 
   for (final asset in assets) {
-    test('$asset is bundled and parses', () async {
+    test('$asset is bundled, defines viewBox, and parses', () async {
       // Throws if the asset is missing from pubspec.yaml.
-      await rootBundle.load(asset);
+      final raw = await rootBundle.loadString(asset);
+      expect(
+        RegExp(r'<svg\b[^>]*\bviewBox="[^"]+"').hasMatch(raw),
+        isTrue,
+        reason: '$asset must declare an explicit viewBox so browsers scale it crisply inside <img>.',
+      );
+      expect(
+        raw.contains('<image'),
+        isFalse,
+        reason: '$asset should stay pure vector SVG without embedded raster bitmaps.',
+      );
       final info = await vg.loadPicture(SvgAssetLoader(asset), null);
       expect(info.size.width, greaterThan(0));
       expect(info.size.height, greaterThan(0));

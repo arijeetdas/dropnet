@@ -6,6 +6,7 @@ import 'package:dropnet/core/security/local_tls_certificate_service.dart';
 import 'package:dropnet/core/networking/tcp_transfer_service.dart';
 import 'package:dropnet/core/utils/file_utils.dart';
 import 'package:dropnet/models/device_model.dart';
+import 'package:dropnet/models/transfer_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -314,6 +315,120 @@ void main() {
         await tempRoot.delete(recursive: true);
       },
       timeout: const Timeout(Duration(minutes: 3)),
+    );
+
+    test(
+      'protocol v4 synchronizes completion after receiver verification and interops with v3',
+      () async {
+        // 1) v4 sender <-> v4 receiver synchronized progress & completion order
+        final sender = TcpTransferService();
+        final receiver = TcpTransferService();
+        final tempRoot = await Directory.systemTemp.createTemp(
+          'dropnet_sync_v4_',
+        );
+        final srcDir = Directory('${tempRoot.path}${Platform.pathSeparator}src')
+          ..createSync(recursive: true);
+        final dstDir = Directory('${tempRoot.path}${Platform.pathSeparator}dst')
+          ..createSync(recursive: true);
+
+        final file = await _createRandomFile(
+          srcDir,
+          'sync_24mb.bin',
+          24 * 1024 * 1024,
+        );
+
+        DateTime? receiverCompletedAt;
+        DateTime? senderCompletedAt;
+        var senderSawOneWhileActive = false;
+
+        final recvDoneSub = receiver.completedTransfersStream.listen((t) {
+          if (t.status == TransferStatus.completed) {
+            receiverCompletedAt ??= DateTime.now();
+          }
+        });
+        final sendDoneSub = sender.completedTransfersStream.listen((t) {
+          if (t.status == TransferStatus.completed) {
+            senderCompletedAt ??= DateTime.now();
+          }
+        });
+        final sendActiveSub = sender.activeTransfersStream.listen((active) {
+          for (final item in active) {
+            if (item.status == TransferStatus.transferring &&
+                item.progress >= 1.0) {
+              senderSawOneWhileActive = true;
+            }
+          }
+        });
+
+        final recvSub = receiver.incomingRequestsStream.listen((requests) {
+          for (final r in requests) {
+            receiver.approveIncomingRequest(r.id);
+          }
+        });
+
+        await receiver.startReceiver(saveDirectory: dstDir.path, port: 45511);
+        final target = _device(
+          '127.0.0.1',
+          'recv-sync',
+          tlsCertificateSha256: await _localFingerprint(),
+        );
+
+        await sender.sendFiles(
+          target: target,
+          filePaths: [file.path],
+          senderDeviceName: 'sender-sync',
+          port: 45511,
+        );
+
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(senderSawOneWhileActive, isFalse);
+        expect(receiverCompletedAt, isNotNull);
+        expect(senderCompletedAt, isNotNull);
+        expect(
+          senderCompletedAt!.isBefore(receiverCompletedAt!),
+          isFalse,
+          reason:
+              'Sender must never complete before receiver verifies & completes.',
+        );
+        final received = _receivedFile(dstDir, 'sync_24mb.bin');
+        expect(await _sha(received), await _sha(file));
+
+        await recvDoneSub.cancel();
+        await sendDoneSub.cancel();
+        await sendActiveSub.cancel();
+        await recvSub.cancel();
+        await sender.dispose();
+        await receiver.dispose();
+
+        // 2) v4 sender -> v3 receiver fallback interoperability
+        final v4Sender = TcpTransferService();
+        final v3Receiver = TcpTransferService()..maxProtocolVersion = 3;
+        final dstV3 = Directory(
+          '${tempRoot.path}${Platform.pathSeparator}dst_v3',
+        )..createSync(recursive: true);
+        final small = await _createRandomFile(srcDir, 'interop.bin', 768 * 1024);
+        final v3Sub = v3Receiver.incomingRequestsStream.listen((requests) {
+          for (final r in requests) {
+            v3Receiver.approveIncomingRequest(r.id);
+          }
+        });
+        await v3Receiver.startReceiver(saveDirectory: dstV3.path, port: 45512);
+        await v4Sender.sendFiles(
+          target: target,
+          filePaths: [small.path],
+          senderDeviceName: 'sender-v4',
+          port: 45512,
+        );
+        final outV3 = _receivedFile(dstV3, 'interop.bin');
+        expect(await outV3.exists(), isTrue);
+        expect(await _sha(outV3), await _sha(small));
+
+        await v3Sub.cancel();
+        await v4Sender.dispose();
+        await v3Receiver.dispose();
+        await tempRoot.delete(recursive: true);
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
     );
   });
 }

@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -10,6 +12,262 @@ import 'package:shelf/shelf.dart';
 
 import '../../widgets/platform_logo.dart';
 import '../platform/device_environment.dart';
+
+/// Shared bounded PIN rate-limiter and expiring cookie-session store used by
+/// both [WebServerService] and [TemporaryLinkShareService].
+class WebPinSessionGuard {
+  WebPinSessionGuard({
+    this.cookieName = 'wsid',
+    this.sessionTtl = const Duration(hours: 12),
+    this.maxSessions = 256,
+    this.maxFailedAttempts = 5,
+    this.attemptWindow = const Duration(minutes: 2),
+    this.lockoutDuration = const Duration(minutes: 1),
+  });
+
+  final String cookieName;
+  final Duration sessionTtl;
+  final int maxSessions;
+  final int maxFailedAttempts;
+  final Duration attemptWindow;
+  final Duration lockoutDuration;
+
+  final Random _random = Random.secure();
+  final Map<String, DateTime> _sessions = {};
+  final Map<String, ({int failures, DateTime firstFailureAt, DateTime? lockedUntil})>
+      _attemptsByIp = {};
+
+  void clear() {
+    _sessions.clear();
+    _attemptsByIp.clear();
+  }
+
+  bool isRateLimited(String remoteIp) {
+    final now = DateTime.now();
+    _pruneAttempts(now);
+    final entry = _attemptsByIp[remoteIp];
+    if (entry?.lockedUntil == null) return false;
+    if (now.isBefore(entry!.lockedUntil!)) {
+      return true;
+    }
+    _attemptsByIp.remove(remoteIp);
+    return false;
+  }
+
+  void recordFailure(String remoteIp) {
+    final now = DateTime.now();
+    _pruneAttempts(now);
+    final existing = _attemptsByIp[remoteIp];
+    if (existing == null ||
+        now.difference(existing.firstFailureAt) > attemptWindow) {
+      if (_attemptsByIp.length >= 1024) {
+        _attemptsByIp.remove(_attemptsByIp.keys.first);
+      }
+      _attemptsByIp[remoteIp] = (
+        failures: 1,
+        firstFailureAt: now,
+        lockedUntil: null,
+      );
+      return;
+    }
+    final nextFailures = existing.failures + 1;
+    final lockedUntil = nextFailures >= maxFailedAttempts
+        ? now.add(lockoutDuration)
+        : null;
+    _attemptsByIp[remoteIp] = (
+      failures: nextFailures,
+      firstFailureAt: existing.firstFailureAt,
+      lockedUntil: lockedUntil,
+    );
+  }
+
+  void recordSuccess(String remoteIp) {
+    _attemptsByIp.remove(remoteIp);
+  }
+
+  String createSession() {
+    final now = DateTime.now();
+    _pruneSessions(now);
+    if (_sessions.length >= maxSessions) {
+      _sessions.remove(_sessions.keys.first);
+    }
+    final bytes = List<int>.generate(24, (_) => _random.nextInt(256));
+    final sid = base64Url.encode(bytes);
+    _sessions[sid] = now.add(sessionTtl);
+    return sid;
+  }
+
+  bool isValidSessionCookie(String cookieHeader) {
+    final prefix = '$cookieName=';
+    final now = DateTime.now();
+    for (final segment in cookieHeader.split(';')) {
+      final trimmed = segment.trim();
+      if (!trimmed.startsWith(prefix)) continue;
+      final sid = trimmed.substring(prefix.length);
+      final expiry = _sessions[sid];
+      if (expiry == null) return false;
+      if (now.isAfter(expiry)) {
+        _sessions.remove(sid);
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  void _pruneSessions(DateTime now) {
+    _sessions.removeWhere((_, expiry) => now.isAfter(expiry));
+  }
+
+  void _pruneAttempts(DateTime now) {
+    _attemptsByIp.removeWhere((_, entry) {
+      if (entry.lockedUntil != null) {
+        return now.isAfter(entry.lockedUntil!);
+      }
+      return now.difference(entry.firstFailureAt) > attemptWindow;
+    });
+  }
+}
+
+/// Live browser notification hub (SSE + status probe) shared by both
+/// [WebServerService] and [TemporaryLinkShareService] so open portal tabs
+/// receive an immediate close/expiry popup before the HTTP socket tears down.
+class WebPortalConnectionHub {
+  WebPortalConnectionHub({required this.mode});
+
+  /// Portal mode identifier (`'portal'` or `'share'`).
+  final String mode;
+
+  final Set<StreamController<List<int>>> _clients = {};
+  Timer? _keepAliveTimer;
+  bool _active = false;
+  String? _closedReason;
+
+  bool get isActive => _active;
+  String? get closedReason => _closedReason;
+
+  /// Marks the portal as open and clears any prior close reason.
+  void markOpen() {
+    _active = true;
+    _closedReason = null;
+  }
+
+  /// Lightweight unauthenticated JSON status probe used as an SSE fallback.
+  Response statusResponse() {
+    return Response.ok(
+      jsonEncode({
+        'active': _active,
+        'mode': mode,
+        if (_closedReason != null) 'reason': _closedReason,
+      }),
+      headers: const {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      },
+    );
+  }
+
+  /// Opens a Server-Sent Events stream with output buffering disabled.
+  Response eventsResponse() {
+    late final StreamController<List<int>> controller;
+    controller = StreamController<List<int>>(
+      onCancel: () {
+        _clients.remove(controller);
+        if (_clients.isEmpty) {
+          _keepAliveTimer?.cancel();
+          _keepAliveTimer = null;
+        }
+        if (!controller.isClosed) {
+          unawaited(controller.close());
+        }
+      },
+    );
+
+    if (_active) {
+      _clients.add(controller);
+      _ensureKeepAlive();
+      controller.add(
+        utf8.encode(
+          'retry: 1500\nevent: open\ndata: ${jsonEncode({'active': true, 'mode': mode})}\n\n',
+        ),
+      );
+    } else {
+      final reason = _closedReason ?? 'closed';
+      controller.add(
+        utf8.encode(
+          'event: closed\ndata: ${jsonEncode({'reason': reason, 'mode': mode})}\n\n',
+        ),
+      );
+      unawaited(controller.close());
+    }
+
+    return Response.ok(
+      controller.stream,
+      headers: const {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-store',
+        'x-accel-buffering': 'no',
+      },
+      context: const {'shelf.io.buffer_output': false},
+    );
+  }
+
+  /// Broadcasts a close/expiry event to all connected browsers and waits briefly
+  /// for the frame to flush before the HTTP server socket is closed.
+  Future<void> notifyAndClose({String reason = 'closed'}) async {
+    _active = false;
+    _closedReason = reason;
+    _keepAliveTimer?.cancel();
+    _keepAliveTimer = null;
+
+    if (_clients.isEmpty) return;
+
+    final clients = _clients.toList(growable: false);
+    _clients.clear();
+    final frame = utf8.encode(
+      'event: closed\ndata: ${jsonEncode({'reason': reason, 'mode': mode})}\n\n',
+    );
+    for (final client in clients) {
+      if (!client.isClosed) {
+        try {
+          client.add(frame);
+        } catch (_) {}
+      }
+    }
+
+    // Allow dart:io HttpResponse to write the SSE frame, close the stream so
+    // chunked transfer encoding emits its terminating chunk cleanly, and wait
+    // briefly for the socket flush before _server?.close(force: true) runs.
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    for (final client in clients) {
+      if (!client.isClosed) {
+        try {
+          await client.close();
+        } catch (_) {}
+      }
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+  }
+
+  void _ensureKeepAlive() {
+    if (_keepAliveTimer != null) return;
+    _keepAliveTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (_clients.isEmpty) {
+        _keepAliveTimer?.cancel();
+        _keepAliveTimer = null;
+        return;
+      }
+      final ping = utf8.encode(': keepalive\n\n');
+      for (final client in _clients.toList(growable: false)) {
+        if (!client.isClosed) {
+          try {
+            client.add(ping);
+          } catch (_) {}
+        }
+      }
+    });
+  }
+}
 
 /// Shared look and feel of the pages DropNet serves to browsers (the Web
 /// Portal and the Temporary Share): brand assets, page chrome and the PIN
@@ -23,7 +281,54 @@ class WebPortalKit {
   static const String officialSource = 'https://git-dropnet.arijeet.in';
 
   static const String _iconAsset = 'assets/icon/app_icon.png';
-  static const int _iconSize = 192;
+  static const int _iconSize = 512;
+
+  static const Map<String, String> securityHeaders = {
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer',
+    'content-security-policy':
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+  };
+
+  /// Middleware attaching standard defensive headers to every served HTTP response.
+  static Middleware securityHeadersMiddleware() {
+    return (Handler innerHandler) {
+      return (Request request) async {
+        final response = await innerHandler(request);
+        return response.change(headers: securityHeaders);
+      };
+    };
+  }
+
+  /// Extracts the client IP from a Shelf request.
+  static String remoteIp(Request request) {
+    final info = request.context['shelf.io.connection_info'];
+    if (info is HttpConnectionInfo) {
+      return info.remoteAddress.address;
+    }
+    return 'unknown';
+  }
+
+  /// Reads up to [maxBytes] from [request] and returns `null` if the body
+  /// exceeds the cap, preventing unbounded RAM allocation on control routes.
+  static Future<String?> readBoundedBodyString(
+    Request request, {
+    int maxBytes = 64 * 1024,
+  }) async {
+    final contentLength = request.contentLength;
+    if (contentLength != null && contentLength > maxBytes) {
+      return null;
+    }
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in request.read()) {
+      if (builder.length + chunk.length > maxBytes) {
+        return null;
+      }
+      builder.add(chunk);
+    }
+    return utf8.decode(builder.takeBytes(), allowMalformed: true);
+  }
 
   static final HtmlEscape _escape = const HtmlEscape();
   static String esc(String value) => _escape.convert(value);
@@ -33,9 +338,13 @@ class WebPortalKit {
   // the platform the host app runs on.
 
   static String? _cachedVersion;
+  static String? _cachedPlatformSvg;
+  static String? _cachedPlatformAssetPath;
+  static int _inlineSvgSeq = 0;
 
   /// `2.5.3` from `version: 2.5.3+27` in the bundled pubspec.yaml.
   static Future<String> versionName() async {
+    await _warmPlatformSvg();
     if (_cachedVersion != null) return _cachedVersion!;
     try {
       final pubspec = await rootBundle.loadString('pubspec.yaml');
@@ -49,6 +358,19 @@ class WebPortalKit {
     return '';
   }
 
+  static Future<void> _warmPlatformSvg() async {
+    final path = PlatformLogo.currentAssetPath();
+    if (path == null) return;
+    if (_cachedPlatformSvg != null && _cachedPlatformAssetPath == path) return;
+    try {
+      final raw = await rootBundle.loadString(path);
+      if (raw.contains('<svg')) {
+        _cachedPlatformSvg = raw;
+        _cachedPlatformAssetPath = path;
+      }
+    } catch (_) {}
+  }
+
   static String get platformName => DeviceEnvironment.platformDisplayName;
 
   /// The iOS logo is a single black shape and must be tinted per theme.
@@ -58,11 +380,83 @@ class WebPortalKit {
 
   static String iconUrl(String version) => '$assetBase/icon.png?v=${_v(version)}';
 
-  /// `<img>` of the host platform's logo (the same SVG the app shows).
+  static const int _maxInlineSvgBytes = 48 * 1024;
+
+  /// Inline vector `<svg>` of the host platform's logo with scoped element IDs
+  /// (falling back to `<img src="...platform.svg">` for large SVGs or before
+  /// assets are warmed).
   static String platformLogo(String version, {String className = 'dn-platform-logo'}) {
-    if (PlatformLogo.currentAssetPath() == null) return '';
+    final path = PlatformLogo.currentAssetPath();
+    if (path == null) return '';
+    final cached = _cachedPlatformSvg;
+    if (cached != null &&
+        _cachedPlatformAssetPath == path &&
+        cached.length <= _maxInlineSvgBytes) {
+      return _inlinePlatformSvg(
+        cached,
+        className: className,
+        label: platformName,
+      );
+    }
     return '<img class="$className" src="$assetBase/platform.svg?v=${_v(version)}" alt="${esc(platformName)}" '
-        'height="18" decoding="async" onerror="this.remove()" />';
+        'onerror="this.remove()" />';
+  }
+
+  static String _inlinePlatformSvg(
+    String rawSvg, {
+    required String className,
+    required String label,
+  }) {
+    final start = rawSvg.indexOf('<svg');
+    if (start < 0) {
+      return '';
+    }
+    var svg = rawSvg.substring(start).trim();
+    final scope = 'dn_pl_${++_inlineSvgSeq}_';
+
+    // Scope internal defs IDs (masks, filters, gradients) so multiple inline
+    // logos rendered on the same document never collide.
+    final ids = <String>{};
+    for (final m in RegExp(r'\bid="([^"]+)"').allMatches(svg)) {
+      final id = m.group(1);
+      if (id != null && id.isNotEmpty) ids.add(id);
+    }
+    for (final id in ids) {
+      final escaped = RegExp.escape(id);
+      svg = svg
+          .replaceAll('id="$id"', 'id="$scope$id"')
+          .replaceAll('href="#$id"', 'href="#$scope$id"')
+          .replaceAll(RegExp('url\\(#$escaped\\)'), 'url(#$scope$id)');
+    }
+
+    final openEnd = svg.indexOf('>');
+    if (openEnd < 0) return svg;
+    var openTag = svg.substring(0, openEnd + 1);
+    final viewBoxMatch = RegExp(r'\bviewBox="([^"]+)"').firstMatch(openTag);
+    var aspectStyle = '';
+    if (viewBoxMatch != null) {
+      final parts = viewBoxMatch.group(1)!.trim().split(RegExp(r'[\s,]+'));
+      if (parts.length == 4) {
+        final w = double.tryParse(parts[2]);
+        final h = double.tryParse(parts[3]);
+        if (w != null && h != null && w > 0 && h > 0) {
+          aspectStyle = ' style="aspect-ratio:$w/$h"';
+        }
+      }
+    }
+
+    // Remove static pixel width/height attrs on inline <svg> so CSS height +
+    // aspect-ratio control exact vector scaling without container clipping.
+    openTag = openTag
+        .replaceAll(RegExp(r'\s+(?:width|height)="[^"]*"'), '')
+        .replaceAll(RegExp(r'\s+class="[^"]*"'), '')
+        .replaceFirst(
+          '>',
+          ' class="${esc(className)}" shape-rendering="geometricPrecision" '
+          'role="img" aria-label="${esc(label)}" focusable="false"$aspectStyle>',
+        );
+
+    return '$openTag${svg.substring(openEnd + 1)}';
   }
 
   // ---------------------------------------------------------------------------
@@ -73,7 +467,7 @@ class WebPortalKit {
   /// Serves `/_dropnet/<name>`. Public on purpose: these are the same files
   /// that ship inside every app build.
   static Future<Response> serveAsset(String name) async {
-    const cache = 'public, max-age=86400';
+    const cache = 'no-cache, must-revalidate';
     try {
       switch (name) {
         case 'dropnet.css':
@@ -105,23 +499,51 @@ class WebPortalKit {
     return Response.notFound('Not found');
   }
 
-  /// The app icon downscaled once (the source PNG is >1 MB), falling back to
-  /// the original bytes if decoding is unavailable.
+  /// The app icon downscaled once with high-quality filtering (the source PNG
+  /// is >1 MB), falling back to the original bytes if decoding is unavailable.
   static Future<Uint8List> _loadIcon() async {
     final data = await rootBundle.load(_iconAsset);
     final original = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+    ui.Codec? codec;
+    ui.Image? srcImage;
+    ui.Picture? picture;
+    ui.Image? scaledImage;
     try {
-      final codec = await ui.instantiateImageCodec(
-        original,
-        targetWidth: _iconSize,
-        targetHeight: _iconSize,
-      );
+      codec = await ui.instantiateImageCodec(original);
       final frame = await codec.getNextFrame();
-      final png = await frame.image.toByteData(format: ui.ImageByteFormat.png);
-      frame.image.dispose();
-      codec.dispose();
+      srcImage = frame.image;
+      if (srcImage.width <= _iconSize && srcImage.height <= _iconSize) {
+        return original;
+      }
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      final srcRect = ui.Rect.fromLTWH(
+        0,
+        0,
+        srcImage.width.toDouble(),
+        srcImage.height.toDouble(),
+      );
+      final dstRect = ui.Rect.fromLTWH(
+        0,
+        0,
+        _iconSize.toDouble(),
+        _iconSize.toDouble(),
+      );
+      final paint = ui.Paint()
+        ..filterQuality = ui.FilterQuality.high
+        ..isAntiAlias = true;
+      canvas.drawImageRect(srcImage, srcRect, dstRect, paint);
+      picture = recorder.endRecording();
+      scaledImage = await picture.toImage(_iconSize, _iconSize);
+      final png = await scaledImage.toByteData(format: ui.ImageByteFormat.png);
       if (png != null) return png.buffer.asUint8List();
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      scaledImage?.dispose();
+      picture?.dispose();
+      srcImage?.dispose();
+      codec?.dispose();
+    }
     return original;
   }
 
@@ -144,9 +566,6 @@ class WebPortalKit {
   <title>${esc(title)}</title>
   <link rel="icon" type="image/png" href="$assetBase/icon.png?v=$v" />
   <link rel="apple-touch-icon" href="$assetBase/icon.png?v=$v" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&amp;display=swap" media="print" onload="this.media='all'" />
   <link rel="stylesheet" href="$assetBase/dropnet.css?v=$v" />
   <script>(function(){try{var t=localStorage.getItem('dropnet-theme');if(t==='light'||t==='dark'){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
   $monoStyle''';

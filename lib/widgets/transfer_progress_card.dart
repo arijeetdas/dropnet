@@ -1,9 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/utils/file_utils.dart';
 import '../core/utils/transfer_visuals.dart';
 import '../models/transfer_model.dart';
 import 'speed_indicator.dart';
+import 'wavy_progress_indicators.dart';
 
 class TransferProgressCard extends StatelessWidget {
   const TransferProgressCard({
@@ -24,23 +25,19 @@ class TransferProgressCard extends StatelessWidget {
     final accent = TransferVisuals.accentColor(context, transfer.fileName);
 
     return Card(
-      clipBehavior: Clip.antiAlias,
-      child: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [
-              accent.withValues(alpha: 0.08),
-              colorScheme.surface,
-            ],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
+      elevation: 0,
+      color: colorScheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(22),
+        side: BorderSide(
+          color: colorScheme.outlineVariant.withValues(alpha: 0.5),
         ),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -106,27 +103,31 @@ class TransferProgressCard extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 14),
-              TweenAnimationBuilder<double>(
-                duration: const Duration(milliseconds: 280),
-                tween: Tween(begin: 0, end: progress),
-                builder: (context, value, child) => ClipRRect(
-                  borderRadius: BorderRadius.circular(999),
-                  child: LinearProgressIndicator(
-                    value: value,
-                    minHeight: 10,
-                    backgroundColor: colorScheme.surfaceContainerHighest,
-                  ),
-                ),
+              WavyLinearProgressIndicator(
+                value: progress,
+                color: accent,
+                strokeWidth: 7.0,
+                waveHeight: 3.5,
+                isTerminal: transfer.status == TransferStatus.completed ||
+                    transfer.status == TransferStatus.failed ||
+                    transfer.status == TransferStatus.canceled,
               ),
               const SizedBox(height: 10),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(progressLabel, style: theme.textTheme.titleSmall),
                   Text(
-                    FileUtils.formatSpeed(transfer.speed),
+                    progressLabel,
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  Text(
+                    '${FileUtils.formatBytes(transfer.size * progress)} / ${FileUtils.formatBytes(transfer.size)}',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: colorScheme.onSurfaceVariant,
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
                 ],
@@ -137,7 +138,7 @@ class TransferProgressCard extends StatelessWidget {
                 eta: transfer.eta,
               ),
               if (transfer.status == TransferStatus.transferring && onCancel != null) ...[
-                const SizedBox(height: 6),
+                const SizedBox(height: 8),
                 Align(
                   alignment: Alignment.centerRight,
                   child: TextButton.icon(
@@ -150,8 +151,7 @@ class TransferProgressCard extends StatelessWidget {
             ],
           ),
         ),
-      ),
-    );
+      );
   }
 
   String _statusLabel(TransferStatus status) {

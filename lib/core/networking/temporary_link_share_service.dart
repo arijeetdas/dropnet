@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -124,14 +123,15 @@ class TemporaryLinkShareService {
 
   final LocalTlsCertificateService _tlsCertificates;
   final _controller = StreamController<TemporaryLinkShareState>.broadcast();
-  final _random = Random.secure();
-
   TemporaryLinkShareState _state = TemporaryLinkShareState.initial();
   HttpServer? _server;
   Timer? _expiryTimer;
+  Timer? _postExpiryStopTimer;
+  bool _expired = false;
   List<_SharedFileEntry> _entries = const [];
   String _pin = '';
-  final Set<String> _validSessions = {};
+  final WebPinSessionGuard _pinGuard = WebPinSessionGuard(cookieName: 'dsid');
+  final WebPortalConnectionHub _connectionHub = WebPortalConnectionHub(mode: 'share');
   final List<TempShareClient> _connectedClientsList = [];
 
   Stream<TemporaryLinkShareState> get stateStream => _controller.stream;
@@ -151,12 +151,15 @@ class TemporaryLinkShareService {
     required String platformLabel,
     required String idSuffix,
     Duration? ttl,
+    Duration expiryCloseGrace = const Duration(seconds: 5),
     String pin = '',
   }) async {
     await stop();
 
     _pin = pin.trim();
-    _validSessions.clear();
+    _pinGuard.clear();
+    _expired = false;
+    _connectionHub.markOpen();
     _connectedClientsList.clear();
 
     final entries = await _prepareEntries(filePaths);
@@ -191,15 +194,27 @@ class TemporaryLinkShareService {
         if (!_isAccessAllowed()) {
           return Response.forbidden('Invalid or expired link');
         }
-        final body = await request.readAsString();
+        final remoteIp = WebPortalKit.remoteIp(request);
+        if (_pinGuard.isRateLimited(remoteIp)) {
+          return Response(
+            429,
+            body: 'Too many PIN attempts. Please wait a minute and try again.',
+          );
+        }
+        final body = await WebPortalKit.readBoundedBodyString(request);
+        if (body == null) {
+          return Response(413, body: 'Payload too large');
+        }
         final submittedPin = Uri.splitQueryString(body)['pin'] ?? '';
         if (!_constantTimeEquals(submittedPin, _pin)) {
+          _pinGuard.recordFailure(remoteIp);
           return Response.ok(
             _renderPinGatePage(await WebPortalKit.versionName(), error: true),
             headers: {'content-type': 'text/html; charset=utf-8'},
           );
         }
-        final sid = _createSession();
+        _pinGuard.recordSuccess(remoteIp);
+        final sid = _pinGuard.createSession();
         return Response(
           302,
           headers: {
@@ -246,31 +261,42 @@ class TemporaryLinkShareService {
         return Response.movedPermanently('/');
       })
       ..get(
+        '${WebPortalKit.assetBase}/events',
+        (Request request) => _connectionHub.eventsResponse(),
+      )
+      ..get(
+        '${WebPortalKit.assetBase}/status',
+        (Request request) => _connectionHub.statusResponse(),
+      )
+      ..get(
         '${WebPortalKit.assetBase}/<file>',
         (Request request, String file) => WebPortalKit.serveAsset(file),
       );
 
+    final allHosts = await _collectAllLocalIps(primary: host);
     final tlsContext = await _tlsCertificates.createServerContext(
       commonName: 'DropNet Temporary Link Server',
-      subjectAlternativeNames: _buildSans(host),
+      subjectAlternativeNames: _buildSans(allHosts),
       purpose: TlsCertificatePurpose.webServer,
     );
 
     _server = await shelf_io.serve(
-      const Pipeline().addMiddleware(logRequests()).addHandler(router.call),
+      const Pipeline()
+          .addMiddleware(logRequests())
+          .addMiddleware(WebPortalKit.securityHeadersMiddleware())
+          .addHandler(router.call),
       InternetAddress.anyIPv4,
       0,
       securityContext: tlsContext,
       shared: true,
     );
 
-    final allHosts = await _collectAllLocalIps(primary: host);
     final now = DateTime.now();
     final expiresAt = ttl == null ? null : now.add(ttl);
 
     if (ttl != null) {
       _expiryTimer = Timer(ttl, () {
-        unawaited(stop());
+        _handleExpired(expiryCloseGrace);
       });
     }
 
@@ -297,14 +323,28 @@ class TemporaryLinkShareService {
     _emit();
   }
 
-  Future<void> stop() async {
+  void _handleExpired(Duration closeGrace) {
+    if (_expired || !_state.running) return;
+    _expired = true;
+    unawaited(_connectionHub.notifyAndClose(reason: 'expired'));
+    _postExpiryStopTimer?.cancel();
+    _postExpiryStopTimer = Timer(closeGrace, () {
+      unawaited(stop(reason: 'expired'));
+    });
+  }
+
+  Future<void> stop({String reason = 'closed'}) async {
     _expiryTimer?.cancel();
     _expiryTimer = null;
+    _postExpiryStopTimer?.cancel();
+    _postExpiryStopTimer = null;
+    _expired = false;
+    await _connectionHub.notifyAndClose(reason: reason);
     await _server?.close(force: true);
     _server = null;
     _entries = const [];
     _pin = '';
-    _validSessions.clear();
+    _pinGuard.clear();
     _connectedClientsList.clear();
     if (_state.running) {
       _state = TemporaryLinkShareState.initial();
@@ -318,7 +358,7 @@ class TemporaryLinkShareService {
   }
 
   bool _isAccessAllowed() {
-    return _state.running;
+    return _state.running && !_expired;
   }
 
   bool _constantTimeEquals(String a, String b) {
@@ -360,12 +400,14 @@ class TemporaryLinkShareService {
     return result;
   }
 
-  List<String> _buildSans(String primary) {
-    return <String>[
-      if (_isUsableIpv4(primary)) primary,
+  List<String> _buildSans(List<String> hosts) {
+    final sans = <String>{
+      for (final ip in hosts)
+        if (_isUsableIpv4(ip)) ip,
       'localhost',
       '127.0.0.1',
-    ];
+    };
+    return sans.toList(growable: false);
   }
 
   bool _isUsableIpv4(String value) {
@@ -380,21 +422,8 @@ class TemporaryLinkShareService {
     return true;
   }
 
-  String _createSession() {
-    final bytes = List<int>.generate(24, (_) => _random.nextInt(256));
-    final sid = base64Url.encode(bytes);
-    _validSessions.add(sid);
-    return sid;
-  }
-
   bool _isValidSession(String cookieHeader) {
-    for (final segment in cookieHeader.split(';')) {
-      final trimmed = segment.trim();
-      if (trimmed.startsWith('dsid=')) {
-        return _validSessions.contains(trimmed.substring(5));
-      }
-    }
-    return false;
+    return _pinGuard.isValidSessionCookie(cookieHeader);
   }
 
   void _trackConnection(Request request) {

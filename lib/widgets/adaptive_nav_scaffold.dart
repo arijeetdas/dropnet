@@ -2,7 +2,7 @@ import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -377,10 +377,10 @@ class AdaptiveNavScaffold extends ConsumerWidget {
       currentAlias ??= 'com.dropnet.MainActivityIcon1';
 
       const iconsData = [
-        (asset: 'assets/icon/app_icons/foreground_1.png', alias: 'com.dropnet.MainActivityIcon1'),
-        (asset: 'assets/icon/app_icons/foreground_2.png', alias: 'com.dropnet.MainActivityIcon2'),
-        (asset: 'assets/icon/app_icons/foreground_3.png', alias: 'com.dropnet.MainActivityIcon3'),
-        (asset: 'assets/icon/app_icons/foreground_4.png', alias: 'com.dropnet.MainActivityIcon4'),
+        (asset: 'assets/icon/app_icon.png', alias: 'com.dropnet.MainActivityIcon1'),
+        (asset: 'assets/icon/app_icons/foreground_2.webp', alias: 'com.dropnet.MainActivityIcon2'),
+        (asset: 'assets/icon/app_icons/foreground_3.webp', alias: 'com.dropnet.MainActivityIcon3'),
+        (asset: 'assets/icon/app_icons/foreground_4.webp', alias: 'com.dropnet.MainActivityIcon4'),
       ];
 
       int activeIndex = iconsData.indexWhere((e) => e.alias == currentAlias);

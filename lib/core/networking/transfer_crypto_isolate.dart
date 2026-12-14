@@ -23,13 +23,24 @@ class CryptoIsolatePool {
 
   Future<void> _ensureSpawned() async {
     if (_workers.length >= workerCount) return;
-    _spawning ??= () async {
+    final inFlight = _spawning;
+    if (inFlight != null) {
+      await inFlight;
+      return;
+    }
+    final completer = Completer<void>();
+    _spawning = completer.future;
+    try {
       for (var i = _workers.length; i < workerCount; i++) {
         _workers.add(await _CryptoWorker.spawn());
       }
-    }();
-    await _spawning;
-    _spawning = null;
+      completer.complete();
+    } catch (e, st) {
+      completer.completeError(e, st);
+      rethrow;
+    } finally {
+      _spawning = null;
+    }
   }
 
   _CryptoWorker _pickWorker() {
@@ -75,6 +86,12 @@ class CryptoIsolatePool {
   }
 
   Future<void> disposeAll() async {
+    final pendingSpawn = _spawning;
+    if (pendingSpawn != null) {
+      try {
+        await pendingSpawn;
+      } catch (_) {}
+    }
     for (final worker in _workers) {
       worker.dispose();
     }
@@ -85,19 +102,50 @@ class CryptoIsolatePool {
 enum _CryptoOp { encryptCbcWithHash, decryptCbcAndVerify }
 
 class _CryptoWorker {
-  _CryptoWorker._(this._isolate, this._sendPort, this._responses);
+  _CryptoWorker._(
+    this._isolate,
+    this._sendPort,
+    this._readyPort,
+    this._sub,
+    this._pending,
+  );
 
   final Isolate _isolate;
   final SendPort _sendPort;
-  final Stream<dynamic> _responses;
+  final ReceivePort _readyPort;
+  final StreamSubscription<dynamic> _sub;
+  final Map<int, Completer<Uint8List>> _pending;
   int _nextRequestId = 0;
+  bool _disposed = false;
 
   static Future<_CryptoWorker> spawn() async {
     final readyPort = ReceivePort();
     final isolate = await Isolate.spawn(_workerEntry, readyPort.sendPort);
-    final broadcast = readyPort.asBroadcastStream();
-    final sendPort = await broadcast.first as SendPort;
-    return _CryptoWorker._(isolate, sendPort, broadcast);
+    final pending = <int, Completer<Uint8List>>{};
+    final sendPortCompleter = Completer<SendPort>();
+    late final StreamSubscription<dynamic> sub;
+    sub = readyPort.listen((message) {
+      if (!sendPortCompleter.isCompleted && message is SendPort) {
+        sendPortCompleter.complete(message);
+        return;
+      }
+      if (message is! Map) return;
+      final requestId = message['requestId'];
+      if (requestId is! int) return;
+      final completer = pending.remove(requestId);
+      if (completer == null || completer.isCompleted) return;
+      final error = message['error'] as String?;
+      if (error != null) {
+        completer.completeError(GcmAuthenticationException(error));
+        return;
+      }
+      final resultData = (message['result'] as TransferableTypedData)
+          .materialize()
+          .asUint8List();
+      completer.complete(resultData);
+    });
+    final sendPort = await sendPortCompleter.future;
+    return _CryptoWorker._(isolate, sendPort, readyPort, sub, pending);
   }
 
   Future<Uint8List> process({
@@ -107,20 +155,12 @@ class _CryptoWorker {
     required Uint8List ivOrNonce,
     Uint8List? expectedHash,
   }) async {
+    if (_disposed) {
+      throw StateError('Crypto worker disposed.');
+    }
     final requestId = _nextRequestId++;
     final completer = Completer<Uint8List>();
-    late final StreamSubscription sub;
-    sub = _responses.listen((message) {
-      if (message is! Map || message['requestId'] != requestId) return;
-      sub.cancel();
-      final error = message['error'] as String?;
-      if (error != null) {
-        completer.completeError(GcmAuthenticationException(error));
-        return;
-      }
-      final resultData = (message['result'] as TransferableTypedData).materialize().asUint8List();
-      completer.complete(resultData);
-    });
+    _pending[requestId] = completer;
 
     _sendPort.send({
       'requestId': requestId,
@@ -135,6 +175,16 @@ class _CryptoWorker {
   }
 
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    for (final completer in _pending.values) {
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('Crypto worker disposed.'));
+      }
+    }
+    _pending.clear();
+    _sub.cancel();
+    _readyPort.close();
     _isolate.kill(priority: Isolate.immediate);
   }
 
@@ -195,10 +245,12 @@ Uint8List _decryptCbcAndVerifySync(
   if (actualHash.length != expectedHash.length) {
     throw const GcmAuthenticationException('Chunk hash length mismatch');
   }
+  var diff = 0;
   for (var i = 0; i < actualHash.length; i++) {
-    if (actualHash[i] != expectedHash[i]) {
-      throw const GcmAuthenticationException('Chunk hash mismatch');
-    }
+    diff |= actualHash[i] ^ expectedHash[i];
+  }
+  if (diff != 0) {
+    throw const GcmAuthenticationException('Chunk hash mismatch');
   }
   return plain;
 }

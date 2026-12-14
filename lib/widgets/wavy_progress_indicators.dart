@@ -1,5 +1,5 @@
 import 'dart:math' as math;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// A premium, Material 3 Expressive linear progress indicator that paints
 /// a bold, continuous shifting sine wave for its active track.

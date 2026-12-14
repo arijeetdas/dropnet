@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:loading_indicator_m3e/loading_indicator_m3e.dart';
 
 class ExpressiveLoader extends StatelessWidget {

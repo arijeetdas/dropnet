@@ -1,5 +1,5 @@
-import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:material_ui/material_ui.dart';
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -83,7 +83,9 @@ class _ReceiveScreenState extends ConsumerState<ReceiveScreen>
           quickSaveDismissedModes: state.quickSaveInfoDismissedModes,
           pairingRequired: state.requirePairingCodeForDirectTransfers,
           showIncomingRequestList: state.showIncomingRequestList,
-          pendingRequestsCount: state.pendingIncomingRequests.length,
+          pendingRequestsCount:
+              state.pendingIncomingRequests.length +
+              state.pendingWebIncomingUploads.length,
           useDefaultDeviceIcon: state.useDefaultDeviceIcon,
           customDeviceIcon: state.customDeviceIcon,
           manualConnectEnabled: state.manualConnectEnabled,

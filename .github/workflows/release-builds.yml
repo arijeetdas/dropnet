@@ -10,6 +10,11 @@ on:
     tags:
       - 'v*'
 
+# Ensure all JavaScript actions and composite sub-actions execute on Node.js 24
+# (Node.js 20 is EOL and removed from GitHub-hosted runners).
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   version:
     runs-on: ubuntu-26.04
@@ -26,8 +31,29 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Detected version: $VERSION"
 
-  build-android:
+  verify:
     needs: version
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Analyze & Run Tests
+        run: |
+          flutter analyze --no-fatal-infos
+          flutter test
+
+  build-android:
+    needs: [version, verify]
     runs-on: ubuntu-26.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -69,10 +95,10 @@ jobs:
           echo "DROPNET_KEYSTORE_PATH=$RUNNER_TEMP/dropnet-release.jks" >> "$GITHUB_ENV"
 
       - name: Build Universal APK
-        run: flutter build apk --release
+        run: flutter build apk --release --obfuscate --split-debug-info=build/app/outputs/symbols/android
 
       - name: Build Split-per-ABI APKs
-        run: flutter build apk --release --split-per-abi
+        run: flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/app/outputs/symbols/android-abi
 
       - name: Rename APKs
         run: |
@@ -111,7 +137,7 @@ jobs:
           path: build/app/outputs/flutter-apk/DropNet-v${{ env.VERSION }}-x86_64.apk
 
   build-ios:
-    needs: version
+    needs: [version, verify]
     runs-on: macos-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -134,7 +160,7 @@ jobs:
       # Anyone installing it resigns it themselves with a sideloading tool
       # (e.g. Sideloadly) using their own Apple ID.
       - name: Build Unsigned iOS App
-        run: flutter build ios --release --no-codesign
+        run: flutter build ios --release --no-codesign --obfuscate --split-debug-info=build/ios/symbols
 
       - name: Package IPA
         run: |
@@ -151,7 +177,7 @@ jobs:
           path: build/ios/iphoneos/DropNet-v${{ env.VERSION }}-iOS.ipa
 
   build-linux:
-    needs: version
+    needs: [version, verify]
     runs-on: ubuntu-26.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -195,7 +221,7 @@ jobs:
           path: DropNet-v${{ env.VERSION }}-Linux-x86_64.AppImage
 
   build-macos:
-    needs: version
+    needs: [version, verify]
     runs-on: macos-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -214,7 +240,7 @@ jobs:
         run: flutter pub get
 
       - name: Build macOS Release
-        run: flutter build macos --release
+        run: flutter build macos --release --obfuscate --split-debug-info=build/macos/symbols
 
       - name: Create ZIP Package
         run: |

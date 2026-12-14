@@ -22,10 +22,11 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 2.5.4+28
+version: 2.6.0+29
 
 environment:
-  sdk: '>=3.13.2 <4.0.0'
+  sdk: '>=3.14.0 <4.0.0'
+  flutter: '>=3.50.0'
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions
@@ -36,36 +37,41 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  flutter_riverpod: ^2.6.1
-  go_router: ^16.3.0
-  bonsoir: ^6.1.0
-  network_info_plus: ^6.1.4
-  device_info_plus: ^11.5.0
-  package_info_plus: ^8.3.1
-  file_picker: ^10.3.10
-  desktop_drop: ^0.7.1
+  flutter_riverpod: ^3.5.0
+  go_router: ^18.2.0
+  bonsoir: ^7.0.0
+  network_info_plus: ^8.2.1
+  device_info_plus: ^13.3.0
+  package_info_plus: ^10.2.2
+  file_picker: ^13.6.3
+  desktop_drop: ^0.8.4
   path_provider: ^2.1.6
-  shared_preferences: ^2.5.5
+  shared_preferences: ^2.5.6
+  sqflite: ^2.4.1
+  sqflite_common_ffi: ^2.4.8
   basic_utils: ^5.7.0
-  permission_handler: ^12.0.3
-  crypto: ^3.0.7
-  shelf: ^1.4.2
-  shelf_router: ^1.1.4
+  permission_handler: ^13.1.1
+  crypto: ^3.0.8
+  shelf: ^1.4.3
+  shelf_router: ^1.1.5
   qr_flutter: ^4.1.0
-  uuid: ^4.6.0
+  uuid: ^4.7.0
   encrypt: ^5.0.3
+  pointycastle: ^3.9.1
   path: ^1.9.1
-  url_launcher: ^6.3.2
-  open_filex: ^4.7.0
+  url_launcher: ^6.3.3
+  open_filex: ^5.0.0
   dynamic_color: ^1.9.0
-  cupertino_icons: ^1.0.9
+  cupertino_icons: ^2.0.0
   flutter_dynamic_icon_plus:
     path: packages/flutter_dynamic_icon_plus
   loading_indicator_m3e: ^0.1.1
-  flutter_svg: ^2.0.7
-  mobile_scanner: ^7.4.2
-  share_plus: ^12.0.2
+  flutter_svg: ^2.5.1
+  mobile_scanner: ^7.5.1
+  share_plus: ^13.3.1
 
+  material_ui: ^1.13.0
+  cupertino_ui: ^1.1.8
 dev_dependencies:
   flutter_test:
     sdk: flutter
@@ -79,11 +85,6 @@ dev_dependencies:
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
-
-# Force bonsoir_darwin to 6.0.1 — 6.1.0 has a Swift compiler error:
-# missing `import Foundation` in BonsoirService.swift (uses JSONSerialization without it)
-dependency_overrides:
-  bonsoir_darwin: 6.0.1
 
 flutter_launcher_icons:
   image_path: assets/icon/app_icon.png

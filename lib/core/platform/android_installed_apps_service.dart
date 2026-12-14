@@ -6,7 +6,8 @@ class AndroidInstalledApp {
     required this.packageName,
     required this.apkPath,
     required this.isSystemApp,
-    required this.iconBytes,
+    this.iconPath,
+    this.iconBytes,
     required this.versionName,
     required this.apkSize,
   });
@@ -15,6 +16,7 @@ class AndroidInstalledApp {
   final String packageName;
   final String apkPath;
   final bool isSystemApp;
+  final String? iconPath;
   final Uint8List? iconBytes;
   final String versionName;
   final int apkSize;
@@ -41,6 +43,7 @@ class AndroidInstalledAppsService {
           final packageName = (map['packageName']?.toString() ?? '').trim();
           final apkPath = (map['apkPath']?.toString() ?? '').trim();
           final isSystem = map['isSystemApp'] == true;
+          final iconPath = (map['iconPath']?.toString() ?? '').trim();
           final rawIcon = map['iconBytes'];
           final iconBytes = rawIcon is Uint8List
               ? rawIcon
@@ -57,6 +60,7 @@ class AndroidInstalledAppsService {
             packageName: packageName,
             apkPath: apkPath,
             isSystemApp: isSystem,
+            iconPath: iconPath.isEmpty ? null : iconPath,
             iconBytes: iconBytes,
             versionName: versionName,
             apkSize: apkSize,

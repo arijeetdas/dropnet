@@ -7,8 +7,8 @@ import 'dart:ui';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:material_ui/material_ui.dart';
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -60,45 +60,10 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
   bool _importingSharedFiles = false;
   Timer? _pendingImportRetry;
   Timer? _tempShareCopyResetTimer;
-  Timer? _iosBackgroundRefreshTimer;
-  bool _iosBackgroundRefreshInFlight = false;
-
-  @override
-  void initState() {
-    super.initState();
-    if (!kIsWeb && Platform.isIOS) {
-      // Discovery on iOS occasionally stalls silently (nearby list empties
-      // and never recovers, incoming requests time out unanswered) without
-      // any observed lifecycle event that would explain it. Rather than
-      // depending on a single root cause being found, a lightweight silent
-      // re-announce every 1.5s keeps it self-healing regardless of why it
-      // stalled.
-      _iosBackgroundRefreshTimer = Timer.periodic(
-        const Duration(milliseconds: 1500),
-        (_) => _silentlyRefreshNearbyDevices(),
-      );
-    }
-  }
-
-  Future<void> _silentlyRefreshNearbyDevices() async {
-    if (_iosBackgroundRefreshInFlight || !mounted) {
-      return;
-    }
-    _iosBackgroundRefreshInFlight = true;
-    try {
-      await ref.read(appControllerProvider.notifier).refreshNearbyDevicesLightweight();
-    } catch (_) {
-      // Best-effort background upkeep; a failed attempt just tries again on
-      // the next tick.
-    } finally {
-      _iosBackgroundRefreshInFlight = false;
-    }
-  }
 
   @override
   void dispose() {
     _tempShareCopyResetTimer?.cancel();
-    _iosBackgroundRefreshTimer?.cancel();
     _pendingImportRetry?.cancel();
     super.dispose();
   }
@@ -117,7 +82,24 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
 
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final state = ref.watch(appControllerProvider);
+    ref.watch(
+      appControllerProvider.select(
+        (s) => (
+          devices: s.devices,
+          connectedWebPeers: s.connectedWebPeers,
+          trustedPeers: s.trustedPeers,
+          favoritePeers: s.favoritePeers,
+          manualConnectEnabled: s.manualConnectEnabled,
+          fullPrivateModeEnabled: s.fullPrivateModeEnabled,
+          requirePairingCodeForDirectTransfers:
+              s.requirePairingCodeForDirectTransfers,
+          tempLinkShare: s.tempLinkShare,
+          pendingSharedFilePaths: s.pendingSharedFilePaths,
+          pendingSharedTexts: s.pendingSharedTexts,
+        ),
+      ),
+    );
+    final state = ref.read(appControllerProvider);
     final isAndroid = !kIsWeb && Platform.isAndroid;
     final supportsDragDrop =
         kIsWeb ||
@@ -416,26 +398,22 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
                                       : _clearTargets,
                                   icon: const Icon(Icons.clear_all_rounded),
                                 ),
-                                // Hidden on iOS/iPadOS: restarting mDNS
-                                // discovery on refresh can wedge the app on
-                                // Apple platforms (see DiscoveryService.refreshNow).
-                                if (!Platform.isIOS)
-                                  IconButton(
-                                    iconSize: 20,
-                                    tooltip: 'Refresh',
-                                    padding: const EdgeInsets.all(6),
-                                    constraints: const BoxConstraints(),
-                                    onPressed: _sending || _refreshingNearby
-                                        ? null
-                                        : _refreshNearbyDevices,
-                                    icon: _refreshingNearby
-                                        ? const SizedBox(
-                                            width: 18,
-                                            height: 18,
-                                            child: ExpressiveLoader(),
-                                          )
-                                        : const Icon(Icons.refresh_rounded),
-                                  ),
+                                IconButton(
+                                  iconSize: 20,
+                                  tooltip: 'Refresh',
+                                  padding: const EdgeInsets.all(6),
+                                  constraints: const BoxConstraints(),
+                                  onPressed: _sending || _refreshingNearby
+                                      ? null
+                                      : _refreshNearbyDevices,
+                                  icon: _refreshingNearby
+                                      ? const SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: ExpressiveLoader(),
+                                        )
+                                      : const Icon(Icons.refresh_rounded),
+                                ),
                               ],
                             ),
                           ),
@@ -1753,14 +1731,11 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
   }
 
   Future<void> _pickFile() async {
-    final result = await FilePicker.platform.pickFiles(
-      allowMultiple: true,
-      withData: false,
-    );
-    if (result == null) {
+    final files = await FilePicker.pickFiles();
+    if (files.isEmpty) {
       return;
     }
-    await _addPaths(result.paths.whereType<String>());
+    await _addPaths(files.map((f) => f.path).whereType<String>());
   }
 
   Future<void> _pickMedia() async {
@@ -1784,17 +1759,15 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
 
     final pickerConfig = _pickerConfigForMediaKind(mediaKind);
 
-    final result = await FilePicker.platform.pickFiles(
+    final files = await FilePicker.pickFiles(
       type: pickerConfig.type,
-      allowMultiple: true,
-      withData: false,
       allowedExtensions: pickerConfig.allowedExtensions,
     );
-    if (result == null) {
+    if (files.isEmpty) {
       return;
     }
 
-    final picked = result.paths.whereType<String>().toList(growable: false);
+    final picked = files.map((f) => f.path).whereType<String>().toList(growable: false);
     if (picked.isNotEmpty) {
       await _addPaths(picked);
     }
@@ -2079,7 +2052,8 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
   }
 
   Future<void> _pickFolder() async {
-    final path = await FilePicker.platform.getDirectoryPath();
+    // ignore: deprecated_member_use
+    final path = await FilePicker.getDirectoryPath();
     if (path == null || path.isEmpty) {
       return;
     }
@@ -2229,7 +2203,9 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
     }
 
     final errorsJoined = exceptions.join('; ');
-    print('[DropNet] All temporary directory resolution strategies failed: $errorsJoined');
+    debugPrint(
+      '[DropNet] All temporary directory resolution strategies failed: $errorsJoined',
+    );
     throw FileSystemException(
       'Failed to resolve a writable temporary directory. Errors: $errorsJoined',
       '',
@@ -4704,10 +4680,13 @@ class _InstalledAppsPickerDialogState
                                 backgroundColor: Theme.of(
                                   context,
                                 ).colorScheme.surfaceContainerHighest,
-                                backgroundImage: app.iconBytes != null
-                                    ? MemoryImage(app.iconBytes!)
-                                    : null,
-                                child: app.iconBytes == null
+                                backgroundImage: (app.iconPath != null && app.iconPath!.isNotEmpty)
+                                    ? FileImage(File(app.iconPath!)) as ImageProvider
+                                    : (app.iconBytes != null
+                                        ? MemoryImage(app.iconBytes!)
+                                        : null),
+                                child: ((app.iconPath == null || app.iconPath!.isEmpty) &&
+                                        app.iconBytes == null)
                                     ? const Icon(
                                         Icons.android_rounded,
                                         size: 18,

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/state/app_state.dart';
@@ -21,20 +21,28 @@ class ActiveTransfersScreen extends ConsumerWidget {
           ),
         ),
       ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: state.activeTransfers.isEmpty
-            ? const Center(child: Text('No active transfers.'))
-            : ListView.builder(
-                itemCount: state.activeTransfers.length,
-                itemBuilder: (context, index) {
-                  final transfer = state.activeTransfers[index];
-                  return TransferProgressCard(
-                    transfer: transfer,
-                    onCancel: () => ref.read(appControllerProvider.notifier).cancelTransfer(transfer.id),
-                  );
-                },
-              ),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 820),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: state.activeTransfers.isEmpty
+                ? const Center(child: Text('No active transfers.'))
+                : ListView.separated(
+                    itemCount: state.activeTransfers.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 12),
+                    itemBuilder: (context, index) {
+                      final transfer = state.activeTransfers[index];
+                      return TransferProgressCard(
+                        transfer: transfer,
+                        onCancel: () => ref
+                            .read(appControllerProvider.notifier)
+                            .cancelTransfer(transfer.id),
+                      );
+                    },
+                  ),
+          ),
+        ),
       ),
     );
   }

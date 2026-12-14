@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -20,7 +20,7 @@ import '../../core/platform/device_environment.dart';
 import '../../widgets/chromeos_logo.dart';
 import '../../widgets/macos_smiling_logo.dart';
 import '../../widgets/platform_logo.dart';
-import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
@@ -47,6 +47,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Timer? _nameDebounce;
   Timer? _manufacturerDebounce;
   String _appVersion = '';
+  bool _didSeedName = false;
+  bool _didSeedManufacturer = false;
 
   @override
   void initState() {
@@ -62,7 +64,40 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(appControllerProvider);
+    ref.watch(
+      appControllerProvider.select(
+        (s) => (
+          themeMode: s.themeMode,
+          themeSeed: s.themeSeed,
+          useSystemAccent: s.useSystemAccent,
+          localDeviceBaseName: s.localDeviceBaseName,
+          localDeviceManufacturer: s.localDeviceManufacturer,
+          localDeviceNumber: s.localDeviceNumber,
+          localDevicePlatform: s.localDevicePlatform,
+          localDeviceCpuArchitecture: s.localDeviceCpuArchitecture,
+          installedApkType: s.installedApkType,
+          downloadDirectory: s.downloadDirectory,
+          saveMediaToGallery: s.saveMediaToGallery,
+          categorizeReceivedFiles: s.categorizeReceivedFiles,
+          rememberCategorizeFilesChoice: s.rememberCategorizeFilesChoice,
+          requirePairingCodeForDirectTransfers:
+              s.requirePairingCodeForDirectTransfers,
+          quickSaveMode: s.quickSaveMode,
+          useDefaultDeviceIcon: s.useDefaultDeviceIcon,
+          customDeviceIcon: s.customDeviceIcon,
+          showIncomingRequestList: s.showIncomingRequestList,
+          maxIncomingRequests: s.maxIncomingRequests,
+          incomingRequestTimeoutSeconds: s.incomingRequestTimeoutSeconds,
+          trustedPeers: s.trustedPeers,
+          favoritePeers: s.favoritePeers,
+          advancedFeaturesEnabled: s.advancedFeaturesEnabled,
+          manualConnectEnabled: s.manualConnectEnabled,
+          semiPrivateModeEnabled: s.semiPrivateModeEnabled,
+          fullPrivateModeEnabled: s.fullPrivateModeEnabled,
+        ),
+      ),
+    );
+    final state = ref.read(appControllerProvider);
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final isChromeOS = DeviceEnvironment.isChromeOS;
@@ -78,10 +113,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         (!kIsWeb &&
             (defaultTargetPlatform == TargetPlatform.iOS ||
                 defaultTargetPlatform == TargetPlatform.windows));
-    if (_nameController.text.isEmpty && state.localDeviceBaseName.isNotEmpty) {
+    if (!_didSeedName && state.localDeviceBaseName.isNotEmpty) {
+      _didSeedName = true;
       _nameController.text = state.localDeviceBaseName;
     }
-    if (_manufacturerController.text.isEmpty && state.localDeviceManufacturer.isNotEmpty) {
+    if (!_didSeedManufacturer && state.localDeviceManufacturer.isNotEmpty) {
+      _didSeedManufacturer = true;
       _manufacturerController.text = state.localDeviceManufacturer;
     }
     if (!_maxIncomingRequestsFocusNode.hasFocus) {
@@ -825,10 +862,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       currentAlias ??= 'com.dropnet.MainActivityIcon1';
 
       const iconsData = [
-        (name: 'Default', asset: 'assets/icon/app_icons/foreground_1.png', alias: 'com.dropnet.MainActivityIcon1'),
-        (name: 'Yellow', asset: 'assets/icon/app_icons/foreground_2.png', alias: 'com.dropnet.MainActivityIcon2'),
-        (name: 'Glass G', asset: 'assets/icon/app_icons/foreground_3.png', alias: 'com.dropnet.MainActivityIcon3'),
-        (name: 'Glass Y', asset: 'assets/icon/app_icons/foreground_4.png', alias: 'com.dropnet.MainActivityIcon4'),
+        (name: 'Default', asset: 'assets/icon/app_icon.png', alias: 'com.dropnet.MainActivityIcon1'),
+        (name: 'Yellow', asset: 'assets/icon/app_icons/foreground_2.webp', alias: 'com.dropnet.MainActivityIcon2'),
+        (name: 'Glass G', asset: 'assets/icon/app_icons/foreground_3.webp', alias: 'com.dropnet.MainActivityIcon3'),
+        (name: 'Glass Y', asset: 'assets/icon/app_icons/foreground_4.webp', alias: 'com.dropnet.MainActivityIcon4'),
       ];
 
       int activeIndex = iconsData.indexWhere((e) => e.alias == currentAlias);
@@ -1138,10 +1175,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     currentAlias ??= 'com.dropnet.MainActivityIcon1';
 
     const iconsData = [
-      (name: 'Default', asset: 'assets/icon/app_icons/foreground_1.png', alias: 'com.dropnet.MainActivityIcon1'),
-      (name: 'Yellow', asset: 'assets/icon/app_icons/foreground_2.png', alias: 'com.dropnet.MainActivityIcon2'),
-      (name: 'Glass G', asset: 'assets/icon/app_icons/foreground_3.png', alias: 'com.dropnet.MainActivityIcon3'),
-      (name: 'Glass Y', asset: 'assets/icon/app_icons/foreground_4.png', alias: 'com.dropnet.MainActivityIcon4'),
+      (name: 'Default', asset: 'assets/icon/app_icon.png', alias: 'com.dropnet.MainActivityIcon1'),
+      (name: 'Yellow', asset: 'assets/icon/app_icons/foreground_2.webp', alias: 'com.dropnet.MainActivityIcon2'),
+      (name: 'Glass G', asset: 'assets/icon/app_icons/foreground_3.webp', alias: 'com.dropnet.MainActivityIcon3'),
+      (name: 'Glass Y', asset: 'assets/icon/app_icons/foreground_4.webp', alias: 'com.dropnet.MainActivityIcon4'),
     ];
 
     int initialIndex = iconsData.indexWhere((e) => e.alias == currentAlias);
@@ -1410,7 +1447,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _pickSaveLocation() async {
-    final path = await FilePicker.platform.getDirectoryPath();
+    // ignore: deprecated_member_use
+    final path = await FilePicker.getDirectoryPath();
     if (path == null || path.isEmpty) return;
     if (!mounted) return;
 

@@ -208,6 +208,8 @@
       let pendingOffer = null;
       let activeOfferId = '';
       let uploading = false;
+      let portalClosed = false;
+      let pollTimer = null;
       let filesRenderKey = '';
       let shownOfferKey = '';
 
@@ -772,13 +774,16 @@
       }
 
       async function refreshOfferAndFiles(forceSwitchToReceive = false) {
-        if (!peerId) return;
+        if (!peerId || portalClosed) return;
 
         const sessionRes = await fetch(api('/api/session'), {
           headers: authHeaders(),
         });
         if (!sessionRes.ok) {
           setSessionState('Disconnected', false);
+          if (window.DropNet && window.DropNet.probeConnectionStatus) {
+            window.DropNet.probeConnectionStatus(false);
+          }
           return;
         }
         setSessionState('Connected', true);
@@ -969,9 +974,27 @@
         if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !textOverlay.classList.contains('hidden')) sendTextFromDialog();
       });
 
+      window.addEventListener('dropnet:connection-ended', () => {
+        portalClosed = true;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        hideIncomingOverlay();
+        closeTextDialog();
+        setSessionState('Disconnected', false);
+        setConnectStatus('The connection has been closed.', 'error');
+      });
+
       initializeClientName();
       loadAvailableDevices();
-      setInterval(() => refreshOfferAndFiles(false).catch(() => {}), 2000);
+      pollTimer = setInterval(() => {
+        refreshOfferAndFiles(false).catch(() => {
+          if (!portalClosed && peerId && window.DropNet && window.DropNet.probeConnectionStatus) {
+            window.DropNet.probeConnectionStatus(true);
+          }
+        });
+      }, 2000);
     </script>
   </body>
 </html>

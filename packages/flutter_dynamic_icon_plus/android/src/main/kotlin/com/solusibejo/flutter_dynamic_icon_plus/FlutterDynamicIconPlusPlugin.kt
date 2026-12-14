@@ -12,7 +12,6 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
-import kotlinx.coroutines.CoroutineScope
 
 
 /** FlutterDynamicIconPlusPlugin */
@@ -49,27 +48,42 @@ class FlutterDynamicIconPlusPlugin: FlutterPlugin, MethodCallHandler, ActivityAw
                   "manufactures: $manufacturesInString," +
                   "models: $modelsInString")
 
-          val saved = sp?.edit()?.putString(appIcon, iconName)?.commit()
+          val saved = if (sp != null) {
+            sp.edit().putString(appIcon, iconName).apply()
+            true
+          } else {
+            false
+          }
 
           Log.d("setAlternateIconName", "Saved app icon status: $saved")
 
-          if(saved == true){
+          if(saved){
+            val currentActivity = activity!!
             if(containsOnBlacklist(brandsInString, manufacturesInString, modelsInString)){
-              if(activity != null){
-                if(iconName != null){
-                  ComponentUtil.changeAppIcon(
-                    activity!!,
-                    activity!!.packageManager,
-                    activity!!.packageName
-                  )
-                }
-
-                ComponentUtil.removeCurrentAppIcon(activity!!)
+              if(iconName != null){
+                ComponentUtil.changeAppIcon(
+                  currentActivity,
+                  currentActivity.packageManager,
+                  currentActivity.packageName
+                )
               }
+
+              ComponentUtil.removeCurrentAppIcon(currentActivity)
             }
             else {
-              val flutterDynamicIconPlusService = Intent(activity, FlutterDynamicIconPlusService::class.java)
-              activity?.startService(flutterDynamicIconPlusService)
+              val flutterDynamicIconPlusService = Intent(currentActivity, FlutterDynamicIconPlusService::class.java)
+              try {
+                currentActivity.startService(flutterDynamicIconPlusService)
+              } catch (_: IllegalStateException) {
+                if(iconName != null){
+                  ComponentUtil.changeAppIcon(
+                    currentActivity,
+                    currentActivity.packageManager,
+                    currentActivity.packageName
+                  )
+                }
+                ComponentUtil.removeCurrentAppIcon(currentActivity)
+              }
             }
 
             result.success(true)

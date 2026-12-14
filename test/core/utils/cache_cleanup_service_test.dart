@@ -134,14 +134,33 @@ void main() {
       await freshSession.create(recursive: true);
       File('${staleSession.path}/file.bin').writeAsStringSync('data');
       final oldStamp = DateTime.now().subtract(const Duration(hours: 2));
-      final stampArg =
-          '${oldStamp.year.toString().padLeft(4, '0')}'
-          '${oldStamp.month.toString().padLeft(2, '0')}'
-          '${oldStamp.day.toString().padLeft(2, '0')}'
-          '${oldStamp.hour.toString().padLeft(2, '0')}'
-          '${oldStamp.minute.toString().padLeft(2, '0')}.'
-          '${oldStamp.second.toString().padLeft(2, '0')}';
-      await Process.run('touch', ['-t', stampArg, staleSession.path]);
+      if (Platform.isWindows) {
+        final result = await Process.run(
+          'powershell',
+          [
+            '-NoProfile',
+            '-Command',
+            '[System.IO.Directory]::SetLastWriteTime('
+                '\$env:DROPNET_TEST_DIR, '
+                '[DateTime]::Parse(\$env:DROPNET_TEST_STAMP))',
+          ],
+          environment: {
+            'DROPNET_TEST_DIR': staleSession.path,
+            'DROPNET_TEST_STAMP': oldStamp.toIso8601String(),
+          },
+        );
+        expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+      } else {
+        final stampArg =
+            '${oldStamp.year.toString().padLeft(4, '0')}'
+            '${oldStamp.month.toString().padLeft(2, '0')}'
+            '${oldStamp.day.toString().padLeft(2, '0')}'
+            '${oldStamp.hour.toString().padLeft(2, '0')}'
+            '${oldStamp.minute.toString().padLeft(2, '0')}.'
+            '${oldStamp.second.toString().padLeft(2, '0')}';
+        final result = await Process.run('touch', ['-t', stampArg, staleSession.path]);
+        expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+      }
 
       SharedPreferences.setMockInitialValues({});
       await CacheCleanupService.sweepOnResumeIfDue(dropNetRootDirectory: root.path);

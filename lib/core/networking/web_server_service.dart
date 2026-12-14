@@ -134,28 +134,28 @@ class WebShareState {
 class _WebOutgoingSession {
   const _WebOutgoingSession({
     required this.id,
-    required this.directory,
+    required this.filePathsByName,
     required this.files,
     required this.pendingDecision,
     required this.active,
   });
 
   final String id;
-  final String directory;
+  final Map<String, String> filePathsByName;
   final List<String> files;
   final bool pendingDecision;
   final bool active;
 
   _WebOutgoingSession copyWith({
     String? id,
-    String? directory,
+    Map<String, String>? filePathsByName,
     List<String>? files,
     bool? pendingDecision,
     bool? active,
   }) {
     return _WebOutgoingSession(
       id: id ?? this.id,
-      directory: directory ?? this.directory,
+      filePathsByName: filePathsByName ?? this.filePathsByName,
       files: files ?? this.files,
       pendingDecision: pendingDecision ?? this.pendingDecision,
       active: active ?? this.active,
@@ -194,7 +194,8 @@ class WebServerService {
   bool _categorizeFiles = true;
   String _hostDeviceName = 'DropNet Device';
   String _webPin = '';
-  final Set<String> _validPinSessions = {};
+  final WebPinSessionGuard _pinGuard = WebPinSessionGuard(cookieName: 'wsid');
+  final WebPortalConnectionHub _connectionHub = WebPortalConnectionHub(mode: 'portal');
 
   final Map<String, WebPeerConnectRequest> _pendingPeerRequests = {};
   final Map<String, Completer<bool>> _pendingPeerDecisions = {};
@@ -233,7 +234,8 @@ class WebServerService {
     _categorizeFiles = categorizeFiles;
     _hostDeviceName = hostDeviceName.trim().isEmpty ? 'DropNet Device' : hostDeviceName.trim();
     _webPin = pin.trim();
-    _validPinSessions.clear();
+    _pinGuard.clear();
+    _connectionHub.markOpen();
 
     final host = await _resolveLocalIp();
     final allHosts = await _collectAllLocalIps(primary: host);
@@ -262,15 +264,27 @@ class WebServerService {
         );
       })
       ..post('/verify-pin', (Request request) async {
-        final body = await request.readAsString();
+        final remoteIp = _remoteIp(request);
+        if (_pinGuard.isRateLimited(remoteIp)) {
+          return Response(
+            429,
+            body: 'Too many PIN attempts. Please wait a minute and try again.',
+          );
+        }
+        final body = await WebPortalKit.readBoundedBodyString(request);
+        if (body == null) {
+          return Response(413, body: 'Payload too large');
+        }
         final submitted = Uri.splitQueryString(body)['pin'] ?? '';
         if (!_constantTimeEquals(submitted, _webPin)) {
+          _pinGuard.recordFailure(remoteIp);
           return Response.ok(
             _renderWebPinGatePage(await WebPortalKit.versionName(), error: true),
             headers: {'content-type': 'text/html; charset=utf-8'},
           );
         }
-        final sid = _createPinSession();
+        _pinGuard.recordSuccess(remoteIp);
+        final sid = _pinGuard.createSession();
         return Response(
           302,
           headers: {
@@ -298,7 +312,20 @@ class WebServerService {
           return Response.forbidden('Invalid token');
         }
 
-        final payload = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
+        final rawBody = await WebPortalKit.readBoundedBodyString(request);
+        if (rawBody == null) {
+          return Response(413, body: 'Payload too large');
+        }
+        final Map<String, dynamic> payload;
+        try {
+          final decoded = jsonDecode(rawBody);
+          if (decoded is! Map) {
+            return Response.badRequest(body: 'Invalid JSON payload');
+          }
+          payload = decoded.cast<String, dynamic>();
+        } catch (_) {
+          return Response.badRequest(body: 'Invalid JSON payload');
+        }
         final targetDeviceId = payload['targetDeviceId']?.toString().trim() ?? '';
         if (targetDeviceId != 'host') {
           return Response.forbidden(jsonEncode({'connected': false, 'reason': 'invalid_target'}));
@@ -336,16 +363,16 @@ class WebServerService {
         return Response.ok(jsonEncode({'connected': true, 'peerId': id}), headers: {'content-type': 'application/json'});
       })
       ..get('/api/session', (Request request) async {
-        if (!_isAuthorizedPeer(request)) {
+        if (_authorizedPeerId(request) == null) {
           return Response.forbidden('Not connected');
         }
         return Response.ok(jsonEncode({'connected': true}), headers: {'content-type': 'application/json'});
       })
       ..get('/api/incoming-offer', (Request request) async {
-        if (!_isAuthorizedPeer(request)) {
+        final peerId = _authorizedPeerId(request);
+        if (peerId == null) {
           return Response.forbidden('Invalid token');
         }
-        final peerId = request.url.queryParameters['peerId']!;
         final session = _outgoingSessionsByPeer[peerId];
         if (session == null) {
           return Response.ok(jsonEncode({'hasOffer': false}), headers: {'content-type': 'application/json'});
@@ -366,11 +393,24 @@ class WebServerService {
         );
       })
       ..post('/api/incoming-offer/decision', (Request request) async {
-        if (!_isAuthorizedPeer(request)) {
+        final peerId = _authorizedPeerId(request);
+        if (peerId == null) {
           return Response.forbidden('Invalid token');
         }
-        final peerId = request.url.queryParameters['peerId']!;
-        final payload = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
+        final rawBody = await WebPortalKit.readBoundedBodyString(request);
+        if (rawBody == null) {
+          return Response(413, body: 'Payload too large');
+        }
+        final Map<String, dynamic> payload;
+        try {
+          final decoded = jsonDecode(rawBody);
+          if (decoded is! Map) {
+            return Response.badRequest(body: 'Invalid JSON payload');
+          }
+          payload = decoded.cast<String, dynamic>();
+        } catch (_) {
+          return Response.badRequest(body: 'Invalid JSON payload');
+        }
         final offerId = payload['offerId']?.toString() ?? '';
         final accepted = payload['accepted'] == true;
 
@@ -388,18 +428,18 @@ class WebServerService {
         return Response.ok(jsonEncode({'ok': true}), headers: {'content-type': 'application/json'});
       })
       ..post('/api/end-session', (Request request) async {
-        if (!_isAuthorizedPeer(request)) {
+        final peerId = _authorizedPeerId(request);
+        if (peerId == null) {
           return Response.forbidden('Invalid token');
         }
-        final peerId = request.url.queryParameters['peerId']!;
         await _clearOutgoingSession(peerId);
         return Response.ok(jsonEncode({'ok': true}), headers: {'content-type': 'application/json'});
       })
       ..get('/api/files', (Request request) async {
-        if (!_isAuthorizedPeer(request)) {
+        final peerId = _authorizedPeerId(request);
+        if (peerId == null) {
           return Response.forbidden('Invalid token');
         }
-        final peerId = request.url.queryParameters['peerId']!;
         final session = _outgoingSessionsByPeer[peerId];
         if (session == null || !session.active || session.pendingDecision) {
           return Response.ok(jsonEncode({'files': <String>[]}), headers: {'content-type': 'application/json'});
@@ -407,10 +447,10 @@ class WebServerService {
         return Response.ok(jsonEncode({'files': session.files}), headers: {'content-type': 'application/json'});
       })
       ..post('/api/upload', (Request request) async {
-        if (!_isAuthorizedPeer(request)) {
+        final peerId = _authorizedPeerId(request);
+        if (peerId == null) {
           return Response.forbidden('Invalid token');
         }
-        final peerId = request.url.queryParameters['peerId']!;
         final peer = _connectedPeers[peerId];
         if (peer == null) {
           return Response.forbidden('Not connected');
@@ -426,13 +466,50 @@ class WebServerService {
         final batchFileIndex = int.tryParse(request.url.queryParameters['batchFileIndex'] ?? '');
         final batchTotalBytes = int.tryParse(request.url.queryParameters['batchTotalBytes'] ?? '');
 
-        final bytes = await request.read().expand((chunk) => chunk).toList();
+        final uploadId = const Uuid().v4();
+        final tempDir = Directory(
+          '${Directory.systemTemp.path}${Platform.pathSeparator}dropnet_web_pending',
+        );
+        await tempDir.create(recursive: true);
+        final safeBase = p.basename(
+          fileName.trim().isEmpty
+              ? 'file_${DateTime.now().millisecondsSinceEpoch}'
+              : fileName,
+        );
+        final tempPath = FileUtils.safeJoin(tempDir.path, '${uploadId}_$safeBase');
+        final tempFile = File(tempPath);
+        final sink = tempFile.openWrite();
+        final digestSink = _WebDigestSink();
+        final hashInput = sha256.startChunkedConversion(digestSink);
+        var byteCount = 0;
+        try {
+          await for (final chunk in request.read()) {
+            sink.add(chunk);
+            hashInput.add(chunk);
+            byteCount += chunk.length;
+          }
+          await sink.flush();
+          await sink.close();
+          hashInput.close();
+        } catch (_) {
+          await sink.close();
+          if (await tempFile.exists()) {
+            await tempFile.delete();
+          }
+          return Response.internalServerError(
+            body: jsonEncode({'ok': false, 'reason': 'upload_stream_failed'}),
+            headers: {'content-type': 'application/json'},
+          );
+        }
+
         bool accepted;
         try {
-          accepted = await _queueIncomingUpload(
+          accepted = await _queueIncomingUploadFile(
+            id: uploadId,
             peer: peer,
-            requestedName: fileName,
-            bytes: bytes,
+            requestedName: safeBase,
+            tempFile: tempFile,
+            byteCount: byteCount,
             kind: 'upload',
             fromIp: _remoteIp(request),
             batchId: batchId,
@@ -441,6 +518,9 @@ class WebServerService {
             batchTotalBytes: batchTotalBytes,
           );
         } catch (_) {
+          if (await tempFile.exists()) {
+            await tempFile.delete();
+          }
           return Response.internalServerError(
             body: jsonEncode({'ok': false, 'reason': 'save_failed'}),
             headers: {'content-type': 'application/json'},
@@ -451,20 +531,36 @@ class WebServerService {
           return Response.forbidden(jsonEncode({'ok': false, 'reason': 'rejected'}));
         }
 
-        final digest = sha256.convert(bytes).toString();
+        final digest = digestSink.digest.toString();
         return Response.ok(jsonEncode({'ok': true, 'sha256': digest}), headers: {'content-type': 'application/json'});
       })
       ..post('/api/upload_text', (Request request) async {
-        if (!_isAuthorizedPeer(request)) {
+        final peerId = _authorizedPeerId(request);
+        if (peerId == null) {
           return Response.forbidden('Invalid token');
         }
-        final peerId = request.url.queryParameters['peerId']!;
         final peer = _connectedPeers[peerId];
         if (peer == null) {
           return Response.forbidden('Not connected');
         }
 
-        final body = jsonDecode(await request.readAsString()) as Map<String, dynamic>;
+        final rawBody = await WebPortalKit.readBoundedBodyString(
+          request,
+          maxBytes: 10 * 1024 * 1024,
+        );
+        if (rawBody == null) {
+          return Response(413, body: 'Text payload too large');
+        }
+        final Map<String, dynamic> body;
+        try {
+          final decoded = jsonDecode(rawBody);
+          if (decoded is! Map) {
+            return Response.badRequest(body: 'Invalid JSON payload');
+          }
+          body = decoded.cast<String, dynamic>();
+        } catch (_) {
+          return Response.badRequest(body: 'Invalid JSON payload');
+        }
         final text = body['text']?.toString() ?? '';
         if (text.trim().isEmpty) {
           return Response.badRequest(body: 'Text is empty');
@@ -498,10 +594,10 @@ class WebServerService {
         return Response.ok(jsonEncode({'ok': true}), headers: {'content-type': 'application/json'});
       })
       ..get('/api/download', (Request request) async {
-        if (!_isAuthorizedPeer(request)) {
+        final peerId = _authorizedPeerId(request);
+        if (peerId == null) {
           return Response.forbidden('Invalid token');
         }
-        final peerId = request.url.queryParameters['peerId']!;
         final name = request.url.queryParameters['name'];
         if (name == null || name.isEmpty) {
           return Response.badRequest(body: 'Missing name query parameter');
@@ -515,7 +611,10 @@ class WebServerService {
         final peer = _connectedPeers[peerId];
         final peerName = peer?.name ?? 'Web Peer';
 
-        final filePath = FileUtils.safeJoin(session.directory, name);
+        final filePath = session.filePathsByName[name];
+        if (filePath == null) {
+          return Response.notFound('Not found');
+        }
         final file = File(filePath);
         if (!await file.exists()) {
           return Response.notFound('Not found');
@@ -549,15 +648,26 @@ class WebServerService {
         );
       })
       ..get(
+        '${WebPortalKit.assetBase}/events',
+        (Request request) => _connectionHub.eventsResponse(),
+      )
+      ..get(
+        '${WebPortalKit.assetBase}/status',
+        (Request request) => _connectionHub.statusResponse(),
+      )
+      ..get(
         '${WebPortalKit.assetBase}/<file>',
         (Request request, String file) => WebPortalKit.serveAsset(file),
       );
 
-    final handler = const Pipeline().addMiddleware(logRequests()).addHandler(router.call);
+    final handler = const Pipeline()
+        .addMiddleware(logRequests())
+        .addMiddleware(WebPortalKit.securityHeadersMiddleware())
+        .addHandler(router.call);
     final tlsContext = await _tlsCertificates.createServerContext(
       commonName: 'DropNet Web Server',
       subjectAlternativeNames: <String>[
-        if (host.isNotEmpty) host,
+        ...allHosts,
         'localhost',
         '127.0.0.1',
       ],
@@ -607,6 +717,8 @@ class WebServerService {
       await _clearOutgoingSession(peerId);
     }
 
+    await _connectionHub.notifyAndClose(reason: 'closed');
+
     await _server?.close(force: true);
     _server = null;
 
@@ -616,7 +728,7 @@ class WebServerService {
     _pendingIncomingUploads.clear();
     _requestLogs.clear();
     _webPin = '';
-    _validPinSessions.clear();
+    _pinGuard.clear();
 
     _emitPendingPeerRequests();
     _emitConnectedPeers();
@@ -629,7 +741,7 @@ class WebServerService {
       return 0;
     }
 
-    var copied = 0;
+    var offered = 0;
     final uniquePeers = peerIds.toSet();
     for (final peerId in uniquePeers) {
       if (!_connectedPeers.containsKey(peerId)) {
@@ -639,58 +751,58 @@ class WebServerService {
       await _clearOutgoingSession(peerId);
 
       final sessionId = const Uuid().v4();
-      final sessionDir = Directory(FileUtils.safeJoin(_rootDirectory, 'web_sessions/$peerId/$sessionId'));
-      await sessionDir.create(recursive: true);
-
       final names = <String>[];
-      final seenNames = <String>{};
+      final filePathsByName = <String, String>{};
       for (final sourcePath in filePaths) {
         final source = File(sourcePath);
         if (!await source.exists()) {
           continue;
         }
-        final name = p.basename(sourcePath);
-        final targetPath = FileUtils.safeJoin(sessionDir.path, name);
-        final targetFile = File(targetPath);
-        if (await targetFile.exists()) {
-          await targetFile.delete();
+        final base = FileUtils.sanitizeFileName(p.basename(sourcePath));
+        var displayName = base;
+        var suffix = 2;
+        while (filePathsByName.containsKey(displayName)) {
+          final ext = p.extension(base);
+          final stem = ext.isEmpty
+              ? base
+              : base.substring(0, base.length - ext.length);
+          displayName = '$stem ($suffix)$ext';
+          suffix++;
         }
-        await source.copy(targetPath);
-        if (seenNames.add(name)) {
-          names.add(name);
-        }
-        copied++;
+        filePathsByName[displayName] = sourcePath;
+        names.add(displayName);
+        offered++;
       }
 
       if (names.isEmpty) {
-        if (await sessionDir.exists()) {
-          await sessionDir.delete(recursive: true);
-        }
         continue;
       }
 
       _outgoingSessionsByPeer[peerId] = _WebOutgoingSession(
         id: sessionId,
-        directory: sessionDir.path,
+        filePathsByName: filePathsByName,
         files: names,
         pendingDecision: true,
         active: false,
       );
     }
 
-    return copied;
+    return offered;
   }
 
   bool _isAuthorizedRequest(Request request) {
     return _isTokenValid(_extractBearerToken(request));
   }
 
-  bool _isAuthorizedPeer(Request request) {
+  String? _authorizedPeerId(Request request) {
     if (!_isAuthorizedRequest(request)) {
-      return false;
+      return null;
     }
     final peerId = request.url.queryParameters['peerId'];
-    return peerId != null && _connectedPeers.containsKey(peerId);
+    if (peerId == null || !_connectedPeers.containsKey(peerId)) {
+      return null;
+    }
+    return peerId;
   }
 
   bool _isTokenValid(String? candidate) {
@@ -736,22 +848,8 @@ class WebServerService {
     return diff == 0;
   }
 
-  String _createPinSession() {
-    final rng = Random.secure();
-    final bytes = List<int>.generate(24, (_) => rng.nextInt(256));
-    final sid = base64Url.encode(bytes);
-    _validPinSessions.add(sid);
-    return sid;
-  }
-
   bool _isValidPinSession(String cookieHeader) {
-    for (final segment in cookieHeader.split(';')) {
-      final trimmed = segment.trim();
-      if (trimmed.startsWith('wsid=')) {
-        return _validPinSessions.contains(trimmed.substring(5));
-      }
-    }
-    return false;
+    return _pinGuard.isValidSessionCookie(cookieHeader);
   }
 
   String _renderWebPinGatePage(String version, {bool error = false}) {
@@ -831,14 +929,7 @@ class WebServerService {
   }
 
   Future<void> _clearOutgoingSession(String peerId) async {
-    final session = _outgoingSessionsByPeer.remove(peerId);
-    if (session == null) {
-      return;
-    }
-    final dir = Directory(session.directory);
-    if (await dir.exists()) {
-      await dir.delete(recursive: true);
-    }
+    _outgoingSessionsByPeer.remove(peerId);
   }
 
   Future<bool> _queueIncomingUpload({
@@ -858,7 +949,39 @@ class WebServerService {
 
     final safeBase = p.basename(requestedName.trim().isEmpty ? 'file_${DateTime.now().millisecondsSinceEpoch}' : requestedName);
     final tempPath = FileUtils.safeJoin(tempDir.path, '${id}_$safeBase');
-    await File(tempPath).writeAsBytes(bytes);
+    final tempFile = File(tempPath);
+    await tempFile.writeAsBytes(bytes);
+
+    return _queueIncomingUploadFile(
+      id: id,
+      peer: peer,
+      requestedName: safeBase,
+      tempFile: tempFile,
+      byteCount: bytes.length,
+      kind: kind,
+      fromIp: fromIp,
+      batchId: batchId,
+      batchFileCount: batchFileCount,
+      batchFileIndex: batchFileIndex,
+      batchTotalBytes: batchTotalBytes,
+    );
+  }
+
+  Future<bool> _queueIncomingUploadFile({
+    required String id,
+    required WebPeer peer,
+    required String requestedName,
+    required File tempFile,
+    required int byteCount,
+    required String kind,
+    required String fromIp,
+    String? batchId,
+    int? batchFileCount,
+    int? batchFileIndex,
+    int? batchTotalBytes,
+  }) async {
+    final safeBase = requestedName;
+    final tempPath = tempFile.path;
 
     final request = WebIncomingUploadRequest(
       id: id,
@@ -866,7 +989,7 @@ class WebServerService {
       peerName: peer.name,
       ip: peer.ip,
       fileName: safeBase,
-      size: bytes.length,
+      size: byteCount,
       requestedAt: DateTime.now(),
       batchId: batchId,
       batchFileCount: batchFileCount,
@@ -898,7 +1021,6 @@ class WebServerService {
       }
     }
 
-    final tempFile = File(tempPath);
     if (!accepted) {
       if (await tempFile.exists()) {
         await tempFile.delete();
@@ -922,13 +1044,13 @@ class WebServerService {
     _appendRequestLog(
       kind: kind,
       fileName: safeBase,
-      size: bytes.length,
+      size: byteCount,
       from: fromIp,
       status: 'received',
     );
     _appendHistory(
       fileName: safeBase,
-      size: bytes.length,
+      size: byteCount,
       deviceName: peer.name,
       direction: TransferDirection.received,
       status: TransferStatus.completed,
@@ -938,7 +1060,7 @@ class WebServerService {
     final completedTransfer = TransferModel(
       id: id,
       fileName: safeBase,
-      size: bytes.length,
+      size: byteCount,
       progress: 1.0,
       speed: 0.0,
       status: TransferStatus.completed,
@@ -1190,4 +1312,15 @@ class WebServerService {
     await _completedWebTransferController.close();
     await _controller.close();
   }
+}
+
+class _WebDigestSink implements Sink<Digest> {
+  Digest? _digest;
+  Digest get digest => _digest!;
+
+  @override
+  void add(Digest data) => _digest = data;
+
+  @override
+  void close() {}
 }

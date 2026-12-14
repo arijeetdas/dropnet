@@ -181,7 +181,7 @@ button, input, textarea { font: inherit; color: inherit; }
 .hidden { display: none !important; }
 .dn-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
-svg[viewBox="0 0 24 24"] {
+svg[viewBox="0 0 24 24"]:not(.dn-platform-logo) {
   fill: none;
   stroke: currentColor;
   stroke-width: 1.9;
@@ -281,6 +281,7 @@ svg.dn-fill { fill: currentColor; stroke: none; }
   color: var(--text-2);
   white-space: nowrap;
 }
+.dn-platform-logo { width: auto; object-fit: contain; flex: 0 0 auto; }
 .dn-host-chip .dn-platform-logo { height: 18px; width: auto; max-width: 34px; }
 .dn-host-version {
   padding: 4px 10px;
@@ -740,7 +741,7 @@ svg.dn-fill { fill: currentColor; stroke: none; }
 .dn-device-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 .dn-device-name { font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dn-device-sub { display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); font-size: 0.8rem; font-weight: 600; }
-.dn-device-sub .dn-platform-logo { height: 13px; width: auto; max-width: 24px; }
+.dn-device-sub .dn-platform-logo { height: 15px; width: auto; max-width: 28px; }
 .dn-device input[type="radio"] {
   appearance: none;
   -webkit-appearance: none;
@@ -982,6 +983,7 @@ progress.dn-progress::-moz-progress-bar { background: var(--brand-gradient); bor
   backdrop-filter: blur(6px);
   animation: dn-fade 0.3s var(--ease-out) both;
 }
+.dn-overlay--top { z-index: 160; }
 .dn-dialog {
   width: 100%;
   max-width: 520px;
@@ -1004,6 +1006,10 @@ progress.dn-progress::-moz-progress-bar { background: var(--brand-gradient); bor
   border-radius: 18px;
   background: var(--primary-soft);
   color: var(--primary);
+}
+.dn-dialog-icon--danger {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 .dn-dialog-icon svg { width: 24px; height: 24px; }
 .dn-dialog .dn-title { font-size: 1.4rem; }
@@ -1059,7 +1065,7 @@ progress.dn-progress::-moz-progress-bar { background: var(--brand-gradient); bor
 .dn-footer-copy { display: flex; flex-direction: column; line-height: 1.3; }
 .dn-footer-copy strong { font-size: 1rem; font-weight: 800; letter-spacing: -0.02em; }
 .dn-footer-host { display: inline-flex; align-items: center; gap: 7px; color: var(--text-3); font-size: 0.84rem; font-weight: 600; }
-.dn-footer-host .dn-platform-logo { height: 14px; width: auto; max-width: 26px; }
+.dn-footer-host .dn-platform-logo { height: 16px; width: auto; max-width: 30px; }
 .dn-dot-sep { opacity: 0.6; }
 .dn-footer-links { display: flex; flex-wrap: wrap; gap: 6px; }
 .dn-footer-links a {

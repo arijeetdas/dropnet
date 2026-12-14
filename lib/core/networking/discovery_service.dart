@@ -34,7 +34,8 @@ class DiscoveryService {
   static const Duration _presenceMaxClockSkew = Duration(seconds: 45);
   static const Duration _nonceRetentionWindow = Duration(minutes: 3);
   static const Duration _announceInterval = Duration(milliseconds: 1500);
-  static const Duration _staleDeviceThreshold = Duration(milliseconds: 4500);
+  static const Duration _staleDeviceThreshold = Duration(seconds: 12);
+  static const Duration _broadcastTargetCacheTtl = Duration(seconds: 6);
 
   String _deviceBaseName;
   int _deviceNumber;
@@ -59,10 +60,24 @@ class DiscoveryService {
   bool _restartingSocket = false;
   bool _fullPrivateMode = false;
   bool _running = false;
+  Future<void>? _refreshInFlight;
   Timer? _announceTimer;
   Timer? _pruneTimer;
   final Map<String, DeviceModel> _devices = {};
+  final Map<String, ({String ip, int discoveryPort, int listeningPort, DateTime at})>
+      _knownPeerEndpoints = {};
+  List<InternetAddress>? _cachedBroadcastTargets;
+  DateTime? _broadcastTargetsCachedAt;
+  /// Peers the user explicitly connected to (Direct IP / QR / approved
+  /// manual-connect request). Only these count as "manual" connections.
   final Set<String> _manualDeviceIds = {};
+
+  /// Peers found by the automatic subnet-probe fallback. They are ordinary
+  /// discovered devices (never "manual"), but are exempt from staleness
+  /// pruning because, on networks that block broadcast/multicast, nothing
+  /// will ever refresh their lastSeen. Dropped from this set as soon as
+  /// regular UDP/mDNS discovery sees them.
+  final Set<String> _probedDeviceIds = {};
   bool _identityLoaded = false;
   String? _cachedLocalIp;
   DateTime? _lastIpCacheTime;
@@ -218,7 +233,22 @@ class DiscoveryService {
     _pruneTimer = null;
     await _socketSub?.cancel();
     _socketSub = null;
-    await _mdnsSub?.cancel();
+    await _stopMdnsSafely();
+    _resolvingServiceNames.clear();
+    _socket?.close();
+    _socket = null;
+  }
+
+  /// Tears down the mDNS browser and advertiser without ever throwing.
+  ///
+  /// Bonsoir's stop() can fail on platforms where mDNS never came up — e.g.
+  /// bonsoir_linux throws a null-check error from AvahiBonsoirBroadcast.stop
+  /// when avahi-daemon isn't running, which used to escape as an unhandled
+  /// exception every time the device name/number/settings changed.
+  Future<void> _stopMdnsSafely() async {
+    try {
+      await _mdnsSub?.cancel();
+    } catch (_) {}
     _mdnsSub = null;
     if (kDebugMode) {
       if (_mdnsDiscovery != null) {
@@ -238,15 +268,24 @@ class DiscoveryService {
       await _mdnsBroadcast?.stop().timeout(const Duration(seconds: 2));
     } catch (_) {}
     _mdnsBroadcast = null;
-    _resolvingServiceNames.clear();
-    _socket?.close();
-    _socket = null;
   }
 
   void addManualDevice(DeviceModel device) {
     final key = device.deviceId.trim().isEmpty ? device.ipAddress : device.deviceId.trim();
-    _manualDeviceIds.add(key);
     _upsertDiscoveredDevice(key, device);
+    _manualDeviceIds.add(key);
+  }
+
+  /// Adds a peer found by the automatic subnet probe as a normal discovered
+  /// device. Never overrides an entry that discovery or the user already
+  /// added, and never marks it as a manual connection.
+  void addProbedDevice(DeviceModel device) {
+    final key = device.deviceId.trim().isEmpty ? device.ipAddress : device.deviceId.trim();
+    if (_devices.containsKey(key) || _manualDeviceIds.contains(key)) {
+      return;
+    }
+    _upsertDiscoveredDevice(key, device);
+    _probedDeviceIds.add(key);
   }
 
   bool isManualDevice(DeviceModel device) {
@@ -257,8 +296,43 @@ class DiscoveryService {
   void removeManualDevice(DeviceModel device) {
     final key = device.deviceId.trim().isEmpty ? device.ipAddress : device.deviceId.trim();
     _manualDeviceIds.remove(key);
+    _probedDeviceIds.remove(key);
     _devices.remove(key);
     _emitDevices();
+  }
+
+  /// Clears all manual-connection flags (used when Manual Connect is disabled
+  /// in Advanced Settings so normal discovered devices never keep manual UI).
+  void clearManualDevices() {
+    if (_manualDeviceIds.isEmpty) {
+      return;
+    }
+    final manualIds = _manualDeviceIds.toList(growable: false);
+    _manualDeviceIds.clear();
+    for (final id in manualIds) {
+      final existing = _devices[id];
+      if (existing != null && _isMisleadingDirectLabel(existing.manufacturer)) {
+        _devices[id] = existing.copyWith(manufacturer: '');
+      }
+    }
+    _emitDevices();
+  }
+
+  /// Known peer endpoints observed recently on this LAN, used for fast
+  /// unicast recovery without scanning the entire subnet.
+  List<({String ip, int listeningPort})> get knownPeerEndpoints {
+    final now = DateTime.now();
+    _knownPeerEndpoints.removeWhere(
+      (_, entry) => now.difference(entry.at) > const Duration(minutes: 5),
+    );
+    return _knownPeerEndpoints.values
+        .map((e) => (ip: e.ip, listeningPort: e.listeningPort))
+        .toList(growable: false);
+  }
+
+  static bool _isMisleadingDirectLabel(String raw) {
+    final lower = raw.trim().toLowerCase();
+    return lower == 'direct ip connection' || lower == 'manual connection';
   }
 
 
@@ -271,12 +345,7 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _mdnsSub?.cancel();
-      _mdnsSub = null;
-      await _mdnsDiscovery?.stop();
-      _mdnsDiscovery = null;
-      await _mdnsBroadcast?.stop();
-      _mdnsBroadcast = null;
+      await _stopMdnsSafely();
       await _startMdns();
     }
   }
@@ -289,12 +358,7 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _mdnsSub?.cancel();
-      _mdnsSub = null;
-      await _mdnsDiscovery?.stop();
-      _mdnsDiscovery = null;
-      await _mdnsBroadcast?.stop();
-      _mdnsBroadcast = null;
+      await _stopMdnsSafely();
       await _startMdns();
     }
   }
@@ -311,12 +375,7 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _mdnsSub?.cancel();
-      _mdnsSub = null;
-      await _mdnsDiscovery?.stop();
-      _mdnsDiscovery = null;
-      await _mdnsBroadcast?.stop();
-      _mdnsBroadcast = null;
+      await _stopMdnsSafely();
       await _startMdns();
     }
   }
@@ -329,6 +388,7 @@ class DiscoveryService {
 
     if (_devices.isNotEmpty) {
       _devices.clear();
+      _probedDeviceIds.clear();
       _emitDevices();
     }
 
@@ -338,12 +398,7 @@ class DiscoveryService {
 
     await _announce();
     if (!Platform.isWindows) {
-      await _mdnsSub?.cancel();
-      _mdnsSub = null;
-      await _mdnsDiscovery?.stop();
-      _mdnsDiscovery = null;
-      await _mdnsBroadcast?.stop();
-      _mdnsBroadcast = null;
+      await _stopMdnsSafely();
       await _startMdns();
     }
   }
@@ -360,12 +415,7 @@ class DiscoveryService {
 
     await _announce();
     if (!Platform.isWindows) {
-      await _mdnsSub?.cancel();
-      _mdnsSub = null;
-      await _mdnsDiscovery?.stop();
-      _mdnsDiscovery = null;
-      await _mdnsBroadcast?.stop();
-      _mdnsBroadcast = null;
+      await _stopMdnsSafely();
       await _startMdns();
     }
   }
@@ -383,33 +433,38 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _mdnsSub?.cancel();
-      _mdnsSub = null;
-      await _mdnsDiscovery?.stop();
-      _mdnsDiscovery = null;
-      await _mdnsBroadcast?.stop();
-      _mdnsBroadcast = null;
+      await _stopMdnsSafely();
       await _startMdns();
     }
   }
 
-  Future<void> refreshNow() async {
+  Future<void> refreshNow() {
+    return _refreshInFlight ??= _refreshNowInternal().whenComplete(() {
+      _refreshInFlight = null;
+    });
+  }
+
+  Future<void> _refreshNowInternal() async {
     _cachedLocalIp = null;
     _lastIpCacheTime = null;
+    _cachedBroadcastTargets = null;
+    _broadcastTargetsCachedAt = null;
     try {
       if (_socket == null) {
         await start().timeout(const Duration(seconds: 2));
         return;
       }
       _normalizeCachedDevices();
-      await _announce().timeout(const Duration(seconds: 1));
+      await _announce().timeout(const Duration(seconds: 2));
 
-      // Refresh Bonsoir discovery by stopping and starting it again.
-      // Skipped on iOS: tearing down NWBrowser while a DNSServiceResolve
-      // callback is in flight races with bonsoir_darwin's native resolver
-      // teardown and can wedge the app. The periodic mDNS browser and the
-      // UDP re-announce below are enough to surface devices on refresh.
-      if (!Platform.isWindows && !Platform.isIOS && _mdnsDiscovery != null) {
+      // Refresh Bonsoir discovery only on non-Apple platforms: tearing down
+      // NWBrowser while DNSServiceResolve is active can wedge bonsoir_darwin on
+      // iOS/macOS. UDP broadcast + unicast pings + probe recovery handle
+      // Apple platforms reliably without browser restarts.
+      if (!Platform.isWindows &&
+          !Platform.isIOS &&
+          !Platform.isMacOS &&
+          _mdnsDiscovery != null) {
         try {
           await _mdnsSub?.cancel();
           _mdnsSub = null;
@@ -425,6 +480,21 @@ class DiscoveryService {
       }
     } catch (_) {}
     _pruneOfflineDevices();
+  }
+
+  /// Re-binds the UDP socket and re-announces after OS sleep/suspension (critical
+  /// on iOS, where backgrounding reclaims UDP descriptors silently without firing
+  /// Dart socket onDone/onError).
+  Future<void> ensureHealthyAfterResume() async {
+    if (!_running) {
+      await start();
+      return;
+    }
+    _cachedLocalIp = null;
+    _lastIpCacheTime = null;
+    _cachedBroadcastTargets = null;
+    _broadcastTargetsCachedAt = null;
+    await _restartSocket();
   }
 
   Future<void> _bindSocket() async {
@@ -646,6 +716,12 @@ class DiscoveryService {
     if (!_broadcastingEnabled) {
       return;
     }
+    if (_socket == null) {
+      if (_running) {
+        unawaited(_restartSocket());
+      }
+      return;
+    }
     final packet = await _buildPresencePacket(
       transport: _presenceTransportBroadcast,
     );
@@ -654,11 +730,41 @@ class DiscoveryService {
     }
 
     final targets = await _collectBroadcastTargets();
+    var sentPackets = 0;
     for (final target in targets) {
       if (kDebugMode) {
         print('[DiscoveryService] Broadcasting presence packet to ${target.address}:$_discoveryPort');
       }
-      _socket?.send(packet, target, _discoveryPort);
+      try {
+        final sent = _socket?.send(packet, target, _discoveryPort) ?? 0;
+        if (sent > 0) {
+          sentPackets++;
+        }
+      } catch (_) {}
+    }
+
+    // Also ping known peer IPs directly via unicast UDP so brief multicast
+    // drops on mobile Wi-Fi never let active devices vanish.
+    final now = DateTime.now();
+    _knownPeerEndpoints.removeWhere(
+      (_, entry) => now.difference(entry.at) > const Duration(minutes: 5),
+    );
+    for (final peer in _knownPeerEndpoints.values) {
+      try {
+        final addr = InternetAddress.tryParse(peer.ip);
+        if (addr != null) {
+          final sent = _socket?.send(packet, addr, peer.discoveryPort) ?? 0;
+          if (sent > 0) {
+            sentPackets++;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // If every send failed/returned 0 on a live network, iOS/Android likely
+    // reclaimed the underlying UDP fd during suspension — self-heal immediately.
+    if (sentPackets == 0 && targets.isNotEmpty && _running && !_restartingSocket) {
+      unawaited(_restartSocket());
     }
   }
 
@@ -777,9 +883,32 @@ class DiscoveryService {
     if (event is BonsoirDiscoveryServiceLostEvent) {
       final service = event.service;
       _resolvingServiceNames.remove(service.name);
-      final id = (service.attributes['deviceId']?.toString() ?? service.name)
-          .trim();
-      _devices.remove(id);
+      final rawAttrId = (service.attributes['deviceId']?.toString() ?? '').trim();
+      String? targetKey;
+      if (rawAttrId.isNotEmpty && _devices.containsKey(rawAttrId)) {
+        targetKey = rawAttrId;
+      } else {
+        for (final entry in _devices.entries) {
+          if (entry.value.deviceName == service.name) {
+            targetKey = entry.key;
+            break;
+          }
+        }
+      }
+      if (targetKey == null ||
+          _manualDeviceIds.contains(targetKey) ||
+          _probedDeviceIds.contains(targetKey)) {
+        return;
+      }
+      // Do not drop peers that were recently seen over UDP/unicast: Bonjour on
+      // iOS/macOS frequently emits transient ServiceLost events when an
+      // interface transitions or a peer briefly dims its screen.
+      final confirmed = _udpConfirmedAddresses[targetKey];
+      if (confirmed != null &&
+          DateTime.now().difference(confirmed.at) <= _staleDeviceThreshold) {
+        return;
+      }
+      _devices.remove(targetKey);
       _emitDevices();
     }
   }
@@ -947,21 +1076,39 @@ class DiscoveryService {
     bool fromUdp = false,
   }) {
     final normalizedKey = key.trim().isEmpty ? device.ipAddress : key.trim();
+    final now = DateTime.now();
+    _udpConfirmedAddresses.removeWhere(
+      (_, entry) => now.difference(entry.at) > _staleDeviceThreshold * 3,
+    );
+    // Seen by regular discovery (or re-added by a caller that re-tags it):
+    // it's no longer just a subnet-probe result, so normal pruning applies.
+    _probedDeviceIds.remove(normalizedKey);
+    if (!_manualDeviceIds.contains(normalizedKey) &&
+        _isMisleadingDirectLabel(device.manufacturer)) {
+      device = device.copyWith(manufacturer: '');
+    }
     if (fromUdp) {
       _udpConfirmedAddresses[normalizedKey] = (
         ip: device.ipAddress,
-        at: DateTime.now(),
+        at: now,
       );
     } else {
       final confirmed = _udpConfirmedAddresses[normalizedKey];
       if (confirmed != null &&
           confirmed.ip != device.ipAddress &&
-          DateTime.now().difference(confirmed.at) <
-              _staleDeviceThreshold * 3) {
+          now.difference(confirmed.at) < _staleDeviceThreshold * 3) {
         // mDNS resolves keep re-firing; don't let them flip a working,
         // UDP-confirmed address to a different advertised one.
         device = device.copyWith(ipAddress: confirmed.ip);
       }
+    }
+    if (_isUsableIpv4(device.ipAddress)) {
+      _knownPeerEndpoints[normalizedKey] = (
+        ip: device.ipAddress,
+        discoveryPort: _discoveryPort,
+        listeningPort: device.port ?? 45455,
+        at: now,
+      );
     }
     final duplicates = <String>[];
     for (final entry in _devices.entries) {
@@ -974,18 +1121,45 @@ class DiscoveryService {
     }
     for (final duplicateKey in duplicates) {
       _devices.remove(duplicateKey);
+      _probedDeviceIds.remove(duplicateKey);
     }
     _devices[normalizedKey] = device;
     _emitDevices();
   }
 
+  /// network_info_plus is skipped on Linux. Its Linux implementation opens a
+  /// fresh NetworkManager client on the system D-Bus for every single call
+  /// and only closes it if NetworkManager answered. On machines without
+  /// NetworkManager (systemd-networkd, iwd, ConnMan, WSL, containers…) each
+  /// call leaked a bus connection and an unhandled async error; at three
+  /// calls per 1.5 s announce, that exhausted the per-user system-bus
+  /// connection limit (256) within minutes, breaking mDNS/avahi and other
+  /// desktop services. With NetworkManager present it still pulled NM's whole
+  /// object tree three times per announce on the UI thread. The
+  /// NetworkInterface-based [_listEligibleIpv4Addresses] already yields the
+  /// same addresses, so nothing is lost.
+  static final bool _useNetworkInfoPlugin = !Platform.isLinux;
+
+  Future<String?> _networkInfoValue(Future<String?> Function() read) {
+    if (!_useNetworkInfoPlugin) {
+      return Future<String?>.value(null);
+    }
+    return read().catchError((_) => null);
+  }
+
   Future<List<InternetAddress>> _collectBroadcastTargets() async {
+    final now = DateTime.now();
+    if (_cachedBroadcastTargets != null &&
+        _broadcastTargetsCachedAt != null &&
+        now.difference(_broadcastTargetsCachedAt!) < _broadcastTargetCacheTtl) {
+      return _cachedBroadcastTargets!;
+    }
     final targets = <String>{_broadcastAddress};
 
     final results = await Future.wait<Object?>([
-      _networkInfo.getWifiBroadcast().catchError((_) => null),
-      _networkInfo.getWifiIP().catchError((_) => null),
-      _networkInfo.getWifiGatewayIP().catchError((_) => null),
+      _networkInfoValue(_networkInfo.getWifiBroadcast),
+      _networkInfoValue(_networkInfo.getWifiIP),
+      _networkInfoValue(_networkInfo.getWifiGatewayIP),
       _listEligibleIpv4Addresses(),
     ]);
 
@@ -1011,7 +1185,10 @@ class DiscoveryService {
       targets.add(_fallbackBroadcastForIp(endpoint.address.address));
     }
 
-    return targets.map(InternetAddress.new).toList(growable: false);
+    final list = targets.map(InternetAddress.new).toList(growable: false);
+    _cachedBroadcastTargets = list;
+    _broadcastTargetsCachedAt = now;
+    return list;
   }
 
   String _fallbackBroadcastForIp(String ipAddress) {
@@ -1028,7 +1205,8 @@ class DiscoveryService {
     for (final entry in _devices.entries) {
       // Never prune manually-added devices — they persist until app restart
       // or they are discovered via normal UDP/mDNS (which keeps lastSeen fresh)
-      if (_manualDeviceIds.contains(entry.key)) {
+      if (_manualDeviceIds.contains(entry.key) ||
+          _probedDeviceIds.contains(entry.key)) {
         continue;
       }
       if (now.difference(entry.value.lastSeen) > _staleDeviceThreshold) {
@@ -1075,7 +1253,7 @@ class DiscoveryService {
 
     String wifiIp = '';
     try {
-      wifiIp = (await _networkInfo.getWifiIP())?.trim() ?? '';
+      wifiIp = (await _networkInfoValue(_networkInfo.getWifiIP))?.trim() ?? '';
     } catch (_) {}
     final interfaces = await _listEligibleIpv4Addresses();
 
@@ -1139,12 +1317,7 @@ class DiscoveryService {
     await _saveIdentity();
     await _announce();
     if (!Platform.isWindows && _socket != null) {
-      await _mdnsSub?.cancel();
-      _mdnsSub = null;
-      await _mdnsDiscovery?.stop();
-      _mdnsDiscovery = null;
-      await _mdnsBroadcast?.stop();
-      _mdnsBroadcast = null;
+      await _stopMdnsSafely();
       await _startMdns();
     }
   }
@@ -1302,12 +1475,7 @@ class DiscoveryService {
     _pruneTimer = null;
     await _socketSub?.cancel();
     _socketSub = null;
-    await _mdnsSub?.cancel();
-    _mdnsSub = null;
-    await _mdnsDiscovery?.stop();
-    _mdnsDiscovery = null;
-    await _mdnsBroadcast?.stop();
-    _mdnsBroadcast = null;
+    await _stopMdnsSafely();
     _socket?.close();
     _socket = null;
     await _devicesController.close();
@@ -1707,6 +1875,13 @@ class DiscoveryService {
     if (certificatePem.isEmpty || signature.isEmpty) {
       // Compact presence packets omit certificate/signature to keep UDP payload
       // within common MTU limits for reliable LAN broadcast discovery.
+      // Reject unauthenticated fingerprint changes for already-known peers.
+      final existingPinned =
+          (_devices[deviceId]?.tlsCertificateSha256 ?? '').trim().toLowerCase();
+      if (existingPinned.isNotEmpty &&
+          !_constantTimeEquals(existingPinned, expectedFingerprint)) {
+        return false;
+      }
       return true;
     }
 
@@ -1762,6 +1937,9 @@ class DiscoveryService {
     );
     if (_recentPresenceNonces.containsKey(nonceKey)) {
       return false;
+    }
+    if (_recentPresenceNonces.length >= 4096) {
+      _recentPresenceNonces.remove(_recentPresenceNonces.keys.first);
     }
     _recentPresenceNonces[nonceKey] = now;
     return true;

@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -22,26 +21,41 @@ class TcpTransferService {
     AesService? aesService,
     LocalTlsCertificateService? tlsCertificateService,
   }) : _aes = aesService ?? AesService(),
-       _tlsCertificates = tlsCertificateService ?? LocalTlsCertificateService();
+       _tlsCertificates = tlsCertificateService ?? LocalTlsCertificateService() {
+    _activeServiceCount++;
+  }
+
+  static int _activeServiceCount = 0;
 
   static const int defaultPort = 45455;
-  static const int defaultChunkSize = 512 * 1024;
+  static const int defaultChunkSize = 1024 * 1024;
   static const int _chunkHashBytes = 32;
+  static const int _maxIncomingHeaderBytes = 64 * 1024;
+  static const int _maxIncomingFrameBytes = 16 * 1024 * 1024;
   static const Duration _sessionDecisionTtl = Duration(minutes: 12);
+  static const Duration _maxControlClockSkew = Duration(minutes: 5);
   static const String _tlsCertCommonName = 'DropNet Local';
   static const List<String> _tlsCertSans = <String>['localhost', '127.0.0.1'];
 
-  /// Wire protocol version this app sends. v2 adds AES-GCM chunk framing (an
-  /// isolate-computed authentication tag replaces the old per-chunk SHA-256),
-  /// a trailer-carried whole-file checksum (computed incrementally instead of
-  /// a redundant upfront file read), and receiver -> sender progress acks.
-  /// The receiver still understands v1 (no `protocolVersion` field) for
-  /// interop with a peer that hasn't updated yet.
-  static const int _protocolVersion = 2;
+  /// Wire protocol version this app sends:
+  /// - v4 streams chunks natively over verified TLS 1.3 (`_frameTagRawChunk`)
+  ///   with a whole-file SHA-256 trailer and receiver-paced `progress_ack`
+  ///   flow control so throughput saturates the link while sender/receiver
+  ///   progress stays synchronized.
+  /// - v3 retains ephemeral P-256 ECDH + AES-CBC fallback when talking to older peers.
+  static const int _protocolVersion = 4;
   static const int _frameTagChunk = 0x01;
   static const int _frameTagTrailer = 0x02;
-  static const int _flushEveryNChunks = 16;
+  static const int _frameTagRawChunk = 0x03;
   static const int _progressEmitIntervalMs = 150;
+  static const int _ackBytesThreshold = 4 * 1024 * 1024;
+  static const int _maxUnackedInFlightBytes = 16 * 1024 * 1024;
+  static const int _maxQueuedReceiverWriteBytes = 8 * 1024 * 1024;
+  static const int _maxConcurrentSessionFiles = 3;
+
+  /// Exposed for tests verifying backwards compatibility with v3 peers.
+  @visibleForTesting
+  int maxProtocolVersion = _protocolVersion;
 
   /// How long the receiver lets an incoming-transfer request sit awaiting
   /// the user's accept/reject decision (see the `decisionCompleter.future`
@@ -86,14 +100,26 @@ class TcpTransferService {
   final Map<String, ({bool accepted, DateTime at})> _sessionDecisions = {};
   final Set<String> _canceled = {};
   final Set<String> _canceledSessions = {};
+  final Map<String, Socket> _activeSendSockets = {};
   final Map<String, Socket> _activeReceiverSockets = {};
+  final Map<String, String> _activeReceiverSessionKeys = {};
   final Set<String> _canceledByReceiver = {};
+
+  bool _isTransferCanceled(String transferId, String sessionId) =>
+      _canceled.contains(transferId) ||
+      (sessionId.isNotEmpty && _canceledSessions.contains(sessionId));
 
   String _localDeviceName = '';
   String _localDeviceId = '';
   String _localDevicePlatform = '';
   String _customDeviceIconName = '';
+  String _localDeviceManufacturer = '';
   String _localTlsCertificateSha256 = '';
+
+  /// Label shown for peers the user explicitly connected to by typing their
+  /// IP in the Manual Connect dialog. Must never be applied to peers found by
+  /// automatic discovery (UDP, mDNS or the subnet-probe fallback).
+  static const directIpConnectionLabel = 'Direct IP Connection';
 
   void setIdentity({
     required String name,
@@ -101,19 +127,29 @@ class TcpTransferService {
     required String platform,
     required String type,
     required String tls,
+    String manufacturer = '',
   }) {
     _localDeviceName = name;
     _localDeviceId = id;
     _localDevicePlatform = platform;
     _customDeviceIconName = type;
     _localTlsCertificateSha256 = tls;
+    _localDeviceManufacturer = manufacturer.trim();
   }
 
+  /// Asks a peer at [ip]:[port] to identify itself.
+  ///
+  /// [userInitiatedDirectIp] must be true only when the user typed the
+  /// address in the Manual Connect dialog; the result is then labelled as a
+  /// Direct IP connection. Automatic probes (subnet scan) pass false so the
+  /// peer keeps its own manufacturer tag and is treated as a normal,
+  /// discovered device.
   Future<DeviceModel> checkDirectDevice(
     String ip,
     int port, {
     Duration connectTimeout = const Duration(seconds: 8),
     Duration responseTimeout = const Duration(seconds: 8),
+    bool userInitiatedDirectIp = true,
   }) async {
     SecureSocket? socket;
     StreamIterator<String>? lineIterator;
@@ -156,10 +192,19 @@ class TcpTransferService {
           (e) => e.name == typeStr,
           orElse: () => DeviceType.other,
         );
+        final rawMfg = (response['manufacturer']?.toString() ?? '').trim();
+        final lowerMfg = rawMfg.toLowerCase();
+        final sanitizedMfg =
+            (lowerMfg == 'direct ip connection' ||
+                    lowerMfg == 'manual connection')
+                ? ''
+                : rawMfg;
         return DeviceModel(
           deviceId: response['id']?.toString() ?? 'manual_${DateTime.now().millisecondsSinceEpoch}',
           deviceName: response['name']?.toString() ?? 'Manual Peer',
-          manufacturer: 'Direct IP Connection',
+          manufacturer: userInitiatedDirectIp
+              ? directIpConnectionLabel
+              : sanitizedMfg,
           platform: response['platform']?.toString() ?? 'other',
           ipAddress: ip,
           deviceType: deviceType,
@@ -287,6 +332,36 @@ class TcpTransferService {
     }
   }
 
+  /// Re-binds an idle receiver listener after iOS/mobile app suspension if the
+  /// OS reclaimed the underlying ServerSocket fd silently while backgrounded.
+  Future<void> ensureReceiverHealthyAfterResume({
+    required String saveDirectory,
+    int port = defaultPort,
+    bool categorizeFiles = true,
+  }) async {
+    if (_server == null) {
+      await startReceiver(
+        saveDirectory: saveDirectory,
+        port: port,
+        categorizeFiles: categorizeFiles,
+      );
+      return;
+    }
+    if (!kIsWeb &&
+        Platform.isIOS &&
+        _active.isEmpty &&
+        _incomingRequests.isEmpty &&
+        _incomingPairingRequests.isEmpty &&
+        _incomingManualConnectRequests.isEmpty) {
+      await stopReceiver();
+      await startReceiver(
+        saveDirectory: saveDirectory,
+        port: port,
+        categorizeFiles: categorizeFiles,
+      );
+    }
+  }
+
   Future<void> sendFiles({
     required DeviceModel target,
     required List<String> filePaths,
@@ -311,31 +386,60 @@ class TcpTransferService {
     }
 
     final sessionId = _uuid.v4();
-    for (var index = 0; index < candidates.length; index++) {
-      // Stop sending remaining files if the session was cancelled
-      if (_canceledSessions.contains(sessionId)) {
-        break;
-      }
-      final path = candidates[index];
-      final outcome = await _sendSingleFileWithRetry(
-        target: target,
-        filePath: path,
-        port: port,
-        senderDeviceName: senderDeviceName,
-        senderDeviceId: senderDeviceId,
-        senderTlsCertificateSha256: senderTlsCertificateSha256,
-        sessionId: sessionId,
-        sessionFileCount: candidates.length,
-        sessionFileIndex: index,
-        sessionTotalBytes: totalBytes,
-        pairingCode: pairingCode,
-      );
-      // The receiver said no to this session. Its answer is remembered per
-      // session on the receiving side, so offering the remaining files would
-      // only produce a string of instant, prompt-less rejections.
-      if (outcome == _SendOutcome.rejected) {
-        break;
-      }
+    // Send the first file before fanning out the rest of the batch so the
+    // receiver sees exactly one approval prompt and caches the session decision
+    // before concurrent sibling streams arrive.
+    final firstOutcome = await _sendSingleFileWithRetry(
+      target: target,
+      filePath: candidates.first,
+      port: port,
+      senderDeviceName: senderDeviceName,
+      senderDeviceId: senderDeviceId,
+      senderTlsCertificateSha256: senderTlsCertificateSha256,
+      sessionId: sessionId,
+      sessionFileCount: candidates.length,
+      sessionFileIndex: 0,
+      sessionTotalBytes: totalBytes,
+      pairingCode: pairingCode,
+    );
+
+    if (candidates.length > 1 &&
+        firstOutcome != _SendOutcome.rejected &&
+        firstOutcome != _SendOutcome.canceled &&
+        !_canceledSessions.contains(sessionId)) {
+      var nextIndex = 1;
+      final workerCount = min(_maxConcurrentSessionFiles, candidates.length - 1);
+      final workers = List<Future<void>>.generate(workerCount, (_) async {
+        while (true) {
+          if (_canceledSessions.contains(sessionId)) {
+            return;
+          }
+          final index = nextIndex;
+          if (index >= candidates.length) {
+            return;
+          }
+          nextIndex++;
+          final outcome = await _sendSingleFileWithRetry(
+            target: target,
+            filePath: candidates[index],
+            port: port,
+            senderDeviceName: senderDeviceName,
+            senderDeviceId: senderDeviceId,
+            senderTlsCertificateSha256: senderTlsCertificateSha256,
+            sessionId: sessionId,
+            sessionFileCount: candidates.length,
+            sessionFileIndex: index,
+            sessionTotalBytes: totalBytes,
+            pairingCode: pairingCode,
+          );
+          if (outcome == _SendOutcome.rejected ||
+              outcome == _SendOutcome.canceled) {
+            cancelTransferSession(sessionId);
+            return;
+          }
+        }
+      });
+      await Future.wait(workers);
     }
     _canceledSessions.remove(sessionId);
   }
@@ -413,15 +517,23 @@ class TcpTransferService {
         utf8.decoder.bind(socket).transform(const LineSplitter()),
       );
 
-      final header = {
+      final requestId = _uuid.v4();
+      final header = <String, dynamic>{
         'kind': 'dropnet_pairing_request',
-        'requestId': _uuid.v4(),
+        'requestId': requestId,
         'fromDeviceName': senderDeviceName,
         'fromDeviceId': senderDeviceId.trim(),
         'fromTlsCertificateSha256':
             senderTlsCertificateSha256.trim().toLowerCase(),
         'pairingCode': normalizedCode,
       };
+      await _attachSenderSignature(
+        header: header,
+        kind: 'dropnet_pairing_request',
+        uniqueId: requestId,
+        deviceId: senderDeviceId.trim(),
+        advertisedFingerprint: senderTlsCertificateSha256.trim().toLowerCase(),
+      );
       socket.add(utf8.encode('${jsonEncode(header)}\n'));
       await socket.flush();
 
@@ -480,9 +592,10 @@ class TcpTransferService {
         utf8.decoder.bind(socket).transform(const LineSplitter()),
       );
 
-      final header = {
+      final requestId = _uuid.v4();
+      final header = <String, dynamic>{
         'kind': 'dropnet_manual_connect_request',
-        'requestId': _uuid.v4(),
+        'requestId': requestId,
         'fromDeviceName': senderDeviceName,
         'fromDeviceId': senderDeviceId.trim(),
         'fromTlsCertificateSha256':
@@ -491,6 +604,13 @@ class TcpTransferService {
         'fromDeviceType': senderDeviceType,
         'fromPort': senderPort,
       };
+      await _attachSenderSignature(
+        header: header,
+        kind: 'dropnet_manual_connect_request',
+        uniqueId: requestId,
+        deviceId: senderDeviceId.trim(),
+        advertisedFingerprint: senderTlsCertificateSha256.trim().toLowerCase(),
+      );
       socket.add(utf8.encode('${jsonEncode(header)}\n'));
       await socket.flush();
 
@@ -540,13 +660,21 @@ class TcpTransferService {
         );
       }
 
-      final header = {
+      final requestId = _uuid.v4();
+      final header = <String, dynamic>{
         'kind': 'dropnet_manual_disconnect_request',
-        'requestId': _uuid.v4(),
+        'requestId': requestId,
         'fromDeviceName': senderDeviceName,
         'fromDeviceId': senderDeviceId.trim(),
         'fromTlsCertificateSha256': senderTlsCertificateSha256.trim().toLowerCase(),
       };
+      await _attachSenderSignature(
+        header: header,
+        kind: 'dropnet_manual_disconnect_request',
+        uniqueId: requestId,
+        deviceId: senderDeviceId.trim(),
+        advertisedFingerprint: senderTlsCertificateSha256.trim().toLowerCase(),
+      );
       socket.add(utf8.encode('${jsonEncode(header)}\n'));
       await socket.flush();
     } catch (_) {
@@ -605,14 +733,22 @@ class TcpTransferService {
         utf8.decoder.bind(socket).transform(const LineSplitter()),
       );
 
-      final header = {
+      final requestId = _uuid.v4();
+      final header = <String, dynamic>{
         'kind': 'dropnet_unpair_request',
-        'requestId': _uuid.v4(),
+        'requestId': requestId,
         'fromDeviceName': senderDeviceName,
         'fromDeviceId': senderDeviceId.trim(),
         'fromTlsCertificateSha256':
             senderTlsCertificateSha256.trim().toLowerCase(),
       };
+      await _attachSenderSignature(
+        header: header,
+        kind: 'dropnet_unpair_request',
+        uniqueId: requestId,
+        deviceId: senderDeviceId.trim(),
+        advertisedFingerprint: senderTlsCertificateSha256.trim().toLowerCase(),
+      );
       socket.add(utf8.encode('${jsonEncode(header)}\n'));
       await socket.flush();
 
@@ -643,7 +779,11 @@ class TcpTransferService {
     const maxAttempts = 3;
     var currentTarget = target;
     var currentPort = port;
-    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+    var useLegacyProtocol = false;
+    for (var attempt = 1; attempt <= maxAttempts;) {
+      if (_canceledSessions.contains(sessionId)) {
+        return _SendOutcome.canceled;
+      }
       // Always connect using the freshest discovery data for this device.
       final resolved = _resolveTarget(currentTarget);
       if (resolved != null) {
@@ -664,11 +804,25 @@ class TcpTransferService {
         attempt: attempt,
         maxAttempts: maxAttempts,
         pairingCode: pairingCode,
+        useLegacyProtocol: useLegacyProtocol,
       );
-      if (outcome != _SendOutcome.retry) {
-        return outcome;
+      if (outcome == _SendOutcome.retryLegacy &&
+          !useLegacyProtocol &&
+          !_canceledSessions.contains(sessionId)) {
+        useLegacyProtocol = true;
+        continue;
       }
-      await Future<void>.delayed(Duration(milliseconds: 500 * attempt));
+      if (outcome != _SendOutcome.retry ||
+          _canceledSessions.contains(sessionId)) {
+        return outcome == _SendOutcome.retry
+            ? _SendOutcome.canceled
+            : outcome;
+      }
+      attempt++;
+      await Future<void>.delayed(Duration(milliseconds: 500 * (attempt - 1)));
+      if (_canceledSessions.contains(sessionId)) {
+        return _SendOutcome.canceled;
+      }
     }
     return _SendOutcome.finished;
   }
@@ -699,6 +853,7 @@ class TcpTransferService {
     required int attempt,
     required int maxAttempts,
     String? pairingCode,
+    bool useLegacyProtocol = false,
   }) async {
     final file = File(filePath);
     if (!await file.exists()) {
@@ -734,7 +889,20 @@ class TcpTransferService {
     SecureSocket? socket;
     RandomAccessFile? reader;
     StreamIterator<String>? lineIterator;
+    var canceledByRecipientSignal = false;
     try {
+      if (_isTransferCanceled(transferId, sessionId)) {
+        _canceled.remove(transferId);
+        _updateTransfer(
+          transferId,
+          (t) => t.copyWith(
+            status: TransferStatus.canceled,
+            errorMessage: 'Canceled by sender.',
+          ),
+        );
+        _archiveTransfer(transferId);
+        return _SendOutcome.canceled;
+      }
       final expectedPeerFingerprint = (target.tlsCertificateSha256 ?? '')
           .trim()
           .toLowerCase();
@@ -764,6 +932,19 @@ class TcpTransferService {
           return matches;
         },
       );
+      _activeSendSockets[transferId] = socket;
+      if (_isTransferCanceled(transferId, sessionId)) {
+        _canceled.remove(transferId);
+        _updateTransfer(
+          transferId,
+          (t) => t.copyWith(
+            status: TransferStatus.canceled,
+            errorMessage: 'Canceled by sender.',
+          ),
+        );
+        _archiveTransfer(transferId);
+        return _SendOutcome.canceled;
+      }
 
       if (!_matchesExpectedCertificateFingerprint(
         socket.peerCertificate,
@@ -781,12 +962,14 @@ class TcpTransferService {
       );
 
       final sessionKey = _aes.generateSessionKey();
-      final wrapped = _aes.wrapSessionKey(sessionKey);
       final normalizedSenderDeviceId = senderDeviceId.trim();
       final normalizedSenderFingerprint = senderTlsCertificateSha256
           .trim()
           .toLowerCase();
-      final header = {
+      final targetProtocolVersion = useLegacyProtocol ? 2 : maxProtocolVersion;
+      final ephemeral = useLegacyProtocol ? null : _aes.generateEphemeralKeyPair();
+      final legacyWrapped = useLegacyProtocol ? _aes.wrapSessionKey(sessionKey) : null;
+      final header = <String, dynamic>{
         'kind': 'dropnet_transfer',
         'transferId': transferId,
         'fileName': p.basename(file.path),
@@ -798,24 +981,50 @@ class TcpTransferService {
         'sessionFileCount': sessionFileCount,
         'sessionFileIndex': sessionFileIndex,
         'sessionTotalBytes': sessionTotalBytes,
-        'wrappedKey': wrapped['wrappedKey'],
-        'wrappedIv': wrapped['wrappedIv'],
-        // v2: checksum travels in a trailer frame after the last chunk
-        // (computed incrementally during the send loop below) instead of
-        // here, so the sender no longer has to read the whole file twice.
-        'protocolVersion': _protocolVersion,
+        'wrappedKey': legacyWrapped?['wrappedKey'] ?? '',
+        'wrappedIv': legacyWrapped?['wrappedIv'] ?? '',
+        if (ephemeral != null) 'senderEphemeralPub': ephemeral.publicKeyBase64,
+        if (!useLegacyProtocol && targetProtocolVersion >= 4) 'tlsNative': true,
+        'protocolVersion': targetProtocolVersion,
       };
       if (pairingCode != null) {
         header['pairingCode'] = pairingCode;
       }
+      await _attachSenderSignature(
+        header: header,
+        kind: 'dropnet_transfer',
+        uniqueId: transferId,
+        deviceId: normalizedSenderDeviceId,
+        advertisedFingerprint: normalizedSenderFingerprint,
+      );
       socket.add(utf8.encode('${jsonEncode(header)}\n'));
 
-      final response = await _readJsonLineFromIterator(
-        lineIterator,
-        timeout: _senderAcceptResponseTimeout,
-      );
+      Map<String, dynamic> response;
+      try {
+        response = await _readJsonLineFromIterator(
+          lineIterator,
+          timeout: _senderAcceptResponseTimeout,
+        );
+      } on SocketException catch (_) {
+        if (_isTransferCanceled(transferId, sessionId)) {
+          return _abortCanceledSend(transferId, byRecipient: false);
+        }
+        if (!useLegacyProtocol) {
+          _discardRetryTransfer(transferId);
+          return _SendOutcome.retryLegacy;
+        }
+        rethrow;
+      }
       final accepted = response['accepted'] as bool? ?? false;
       if (!accepted) {
+        if (_isTransferCanceled(transferId, sessionId)) {
+          return _abortCanceledSend(transferId, byRecipient: false);
+        }
+        if (!useLegacyProtocol && response['unsupportedProtocol'] == true) {
+          _discardRetryTransfer(transferId);
+          return _SendOutcome.retryLegacy;
+        }
+        _canceled.remove(transferId);
         _updateTransfer(
           transferId,
           (t) => t.copyWith(
@@ -826,16 +1035,47 @@ class TcpTransferService {
         _archiveTransfer(transferId);
         return _SendOutcome.rejected;
       }
+      final peerProtocolVersion =
+          (response['protocolVersion'] as num?)?.toInt() ??
+          (useLegacyProtocol ? 2 : 3);
+      final useTlsNativeV4 =
+          !useLegacyProtocol &&
+          targetProtocolVersion >= 4 &&
+          peerProtocolVersion >= 4 &&
+          response['tlsNative'] == true;
+
+      if (!useLegacyProtocol && !useTlsNativeV4) {
+        final receiverEphPub = response['receiverEphemeralPub'];
+        if (receiverEphPub is! String || receiverEphPub.trim().isEmpty) {
+          _discardRetryTransfer(transferId);
+          return _SendOutcome.retryLegacy;
+        }
+        final wrappingKey = _aes.deriveWrappingKey(
+          ownPrivateKey: ephemeral!.privateKey,
+          peerPublicKeyBase64: receiverEphPub,
+          saltContext: '$transferId|$normalizedSenderDeviceId',
+        );
+        final wrapped = _aes.wrapSessionKeyWithKey(sessionKey, wrappingKey);
+        socket.add(
+          utf8.encode(
+            '${jsonEncode({
+              'kind': 'dropnet_key_exchange',
+              'wrappedKey': wrapped['wrappedKey'],
+              'wrappedIv': wrapped['wrappedIv'],
+            })}\n',
+          ),
+        );
+      }
 
       // Receiver -> sender messages keep arriving on this same line stream
       // for the rest of the connection: periodic {"kind":"progress_ack",...}
-      // lines (consumed here to drive real-time, receiver-confirmed
-      // progress) and finally either a plain {"ok":...} result or a
-      // connection-closed/error signal, which completes [receiverResponse].
+      // lines (consumed here to drive receiver-synchronized progress and
+      // sliding-window backpressure) and finally {"ok":...}.
       final receiverResponse = Completer<Map<String, dynamic>>();
       var usingReceiverProgress = false;
-      var lastAckBytes = 0;
-      var lastAckTime = startedAt;
+      var lastConfirmedWritten = 0;
+      Completer<void>? ackWindowWaiter;
+      final ackRateTracker = _TransferRateTracker();
       final ackThrottle = _ProgressThrottle();
       unawaited(() async {
         try {
@@ -850,49 +1090,65 @@ class TcpTransferService {
             if (map['kind'] == 'progress_ack') {
               final written = (map['written'] as num?)?.toInt() ?? 0;
               usingReceiverProgress = true;
+              if (written > lastConfirmedWritten) {
+                lastConfirmedWritten = written;
+              }
+              if (ackWindowWaiter != null && !ackWindowWaiter!.isCompleted) {
+                ackWindowWaiter!.complete();
+              }
               if (ackThrottle.due()) {
-                final now = DateTime.now();
-                final elapsedMs = now.difference(lastAckTime).inMilliseconds;
-                final speed = elapsedMs > 0
-                    ? (written - lastAckBytes) / (elapsedMs / 1000)
-                    : 0.0;
-                final remain = totalSize - written;
-                final eta = speed > 0
-                    ? Duration(seconds: (remain / speed).round())
-                    : null;
+                final metrics = ackRateTracker.sampleCumulative(
+                  totalTransferredBytes: lastConfirmedWritten,
+                  totalSize: totalSize,
+                );
+                // Cap progress below 1.0 until receiver's final {"ok": true}
+                // confirms disk flush & SHA-256 verification succeeded.
+                final syncedProgress = totalSize == 0
+                    ? 0.99
+                    : (lastConfirmedWritten / totalSize).clamp(0.0, 0.99);
                 _updateTransfer(
                   transferId,
                   (t) => t.copyWith(
-                    progress: totalSize == 0 ? 1 : written / totalSize,
-                    speed: speed,
-                    eta: eta,
+                    progress: syncedProgress,
+                    speed: metrics.speed,
+                    eta: metrics.eta,
                   ),
                 );
-                lastAckBytes = written;
-                lastAckTime = now;
               }
               continue;
             }
+            if (map['error'] == 'cancelled_by_recipient' ||
+                (map['error']?.toString().contains('cancelled_by_recipient') ??
+                    false)) {
+              canceledByRecipientSignal = true;
+            }
             if (!receiverResponse.isCompleted) {
               receiverResponse.complete(map);
+            }
+            if (ackWindowWaiter != null && !ackWindowWaiter!.isCompleted) {
+              ackWindowWaiter!.complete();
             }
             return;
           }
           if (!receiverResponse.isCompleted) {
             receiverResponse.complete({'ok': false, 'error': 'Connection closed by peer.'});
           }
+          if (ackWindowWaiter != null && !ackWindowWaiter!.isCompleted) {
+            ackWindowWaiter!.complete();
+          }
         } catch (e) {
           if (!receiverResponse.isCompleted) {
             receiverResponse.complete({'ok': false, 'error': e.toString()});
+          }
+          if (ackWindowWaiter != null && !ackWindowWaiter!.isCompleted) {
+            ackWindowWaiter!.complete();
           }
         }
       }());
 
       int sentBytes = 0;
-      var sentSinceLastSample = 0;
-      var speedSampleTime = DateTime.now();
+      final localRateTracker = _TransferRateTracker();
       final sendThrottle = _ProgressThrottle();
-      var chunksSent = 0;
       final hashSink = _IncrementalDigestSink();
       final hashInput = sha256.startChunkedConversion(hashSink);
 
@@ -901,81 +1157,176 @@ class TcpTransferService {
         (t) => t.copyWith(status: TransferStatus.transferring),
       );
 
-      // 1-chunk-ahead prefetch: kick off the next disk read while the
-      // current chunk's encryption (on a worker isolate) and socket write
-      // are still in flight, so disk I/O and crypto overlap.
-      Future<Uint8List>? pendingRead = totalSize > 0
-          ? reader.read(min(totalSize, _chunkSize))
-          : null;
+      final openReader = reader;
+      var remainingToRead = totalSize;
 
-      while (sentBytes < totalSize && !_canceled.contains(transferId)) {
-        if (receiverResponse.isCompleted) {
-          final res = await receiverResponse.future;
-          final err = res['error']?.toString() ?? 'cancelled_by_recipient';
-          throw SocketException(err);
-        }
-
-        final plain = await pendingRead!;
-        if (plain.isEmpty) {
-          throw const FileSystemException(
-            'Unexpected EOF while reading source file during transfer.',
+      Future<void> enforceSendWindow() async {
+        while ((sentBytes - lastConfirmedWritten) >= _maxUnackedInFlightBytes &&
+            !_isTransferCanceled(transferId, sessionId) &&
+            !receiverResponse.isCompleted) {
+          final waiter = Completer<void>();
+          ackWindowWaiter = waiter;
+          await waiter.future.timeout(
+            const Duration(milliseconds: 500),
+            onTimeout: () {},
           );
+          if (identical(ackWindowWaiter, waiter)) {
+            ackWindowWaiter = null;
+          }
         }
-        hashInput.add(plain);
+      }
 
-        final nextRemain = totalSize - sentBytes - plain.length;
-        pendingRead = nextRemain > 0
-            ? reader.read(min(nextRemain, _chunkSize))
+      if (useTlsNativeV4) {
+        // High-speed TLS 1.3 native stream: 1-chunk read-ahead pipelined with
+        // single streaming SHA-256, zero pure-Dart AES-CBC overhead, and
+        // zero per-chunk frame body allocations.
+        Future<Uint8List>? pendingRead = totalSize > 0
+            ? openReader.read(min(totalSize, _chunkSize))
+            : null;
+        while (pendingRead != null &&
+            !_isTransferCanceled(transferId, sessionId)) {
+          if (receiverResponse.isCompleted) {
+            final res = await receiverResponse.future;
+            final err = res['error']?.toString() ?? 'cancelled_by_recipient';
+            if (canceledByRecipientSignal ||
+                err.contains('cancelled_by_recipient')) {
+              return _abortCanceledSend(transferId, byRecipient: true);
+            }
+            throw SocketException(err);
+          }
+
+          final plain = await pendingRead;
+          if (plain.isEmpty) {
+            throw const FileSystemException(
+              'Unexpected EOF while reading source file during transfer.',
+            );
+          }
+          remainingToRead -= plain.length;
+          pendingRead =
+              (remainingToRead > 0 && !_isTransferCanceled(transferId, sessionId))
+                  ? openReader.read(min(remainingToRead, _chunkSize))
+                  : null;
+
+          hashInput.add(plain);
+          socket.add(_buildFrameHeader(_frameTagRawChunk, plain.length));
+          socket.add(plain);
+          sentBytes += plain.length;
+
+          if (!usingReceiverProgress && sendThrottle.due()) {
+            final metrics = localRateTracker.sampleCumulative(
+              totalTransferredBytes: sentBytes,
+              totalSize: totalSize,
+            );
+            _updateTransfer(
+              transferId,
+              (t) => t.copyWith(
+                // Hold reported progress conservative until first receiver ack.
+                progress: min(0.05, totalSize == 0 ? 0.05 : sentBytes / totalSize),
+                speed: metrics.speed,
+                eta: metrics.eta,
+              ),
+            );
+          }
+
+          await enforceSendWindow();
+
+          if (_speedLimitBytesPerSec > 0) {
+            final waitMs = (plain.length / _speedLimitBytesPerSec * 1000).round();
+            if (waitMs > 1) {
+              await Future<void>.delayed(Duration(milliseconds: waitMs));
+            }
+          }
+        }
+      } else {
+        // Legacy v1/v2/v3 compatibility path (ECDH/legacy AES-CBC chunks).
+        Future<Uint8List>? pendingRead = totalSize > 0
+            ? openReader.read(min(totalSize, _chunkSize))
             : null;
 
-        final iv = _aes.generateIvBytes();
-        final chunkBody = await CryptoIsolatePool.instance.encryptCbcWithHash(
-          plain: plain,
-          key: sessionKey,
-          iv: iv,
-        );
-        socket.add(_buildFrame(_frameTagChunk, chunkBody));
-
-        sentBytes += plain.length;
-        sentSinceLastSample += plain.length;
-        chunksSent++;
-        if (chunksSent % _flushEveryNChunks == 0) {
-          await socket.flush();
-        }
-
-        // Local, buffer-based progress: only used as a fallback until the
-        // first receiver-confirmed progress_ack arrives (see above), after
-        // which the receiver's actual written-bytes count takes over so the
-        // sender's display can't race ahead of what's really been received.
-        if (!usingReceiverProgress && sendThrottle.due()) {
-          final now = DateTime.now();
-          final elapsedMs = now.difference(speedSampleTime).inMilliseconds;
-          final speed = elapsedMs > 0 ? sentSinceLastSample / (elapsedMs / 1000) : 0.0;
-          final remainBytes = totalSize - sentBytes;
-          final eta = speed > 0
-              ? Duration(seconds: (remainBytes / speed).round())
+        Future<({int plainLen, Future<Uint8List> crypto})?> readAndStartNextCrypto() async {
+          final readFut = pendingRead;
+          if (readFut == null) return null;
+          final plain = await readFut;
+          if (plain.isEmpty) {
+            throw const FileSystemException(
+              'Unexpected EOF while reading source file during transfer.',
+            );
+          }
+          hashInput.add(plain);
+          remainingToRead -= plain.length;
+          pendingRead = remainingToRead > 0
+              ? openReader.read(min(remainingToRead, _chunkSize))
               : null;
-          _updateTransfer(
-            transferId,
-            (t) => t.copyWith(
-              progress: sentBytes / totalSize,
-              speed: speed,
-              eta: eta,
-            ),
+          final iv = _aes.generateIvBytes();
+          final cryptoFut = CryptoIsolatePool.instance.encryptCbcWithHash(
+            plain: plain,
+            key: sessionKey,
+            iv: iv,
           );
-          sentSinceLastSample = 0;
-          speedSampleTime = now;
+          return (plainLen: plain.length, crypto: cryptoFut);
         }
 
-        if (_speedLimitBytesPerSec > 0) {
-          final waitMs = (plain.length / _speedLimitBytesPerSec * 1000).round();
-          if (waitMs > 1) {
-            await Future<void>.delayed(Duration(milliseconds: waitMs));
+        var inFlightCrypto =
+            (totalSize > 0 && !_isTransferCanceled(transferId, sessionId))
+            ? await readAndStartNextCrypto()
+            : null;
+
+        while (inFlightCrypto != null &&
+            !_isTransferCanceled(transferId, sessionId)) {
+          if (receiverResponse.isCompleted) {
+            final res = await receiverResponse.future;
+            final err = res['error']?.toString() ?? 'cancelled_by_recipient';
+            if (canceledByRecipientSignal ||
+                err.contains('cancelled_by_recipient')) {
+              return _abortCanceledSend(transferId, byRecipient: true);
+            }
+            throw SocketException(err);
+          }
+
+          final current = inFlightCrypto;
+          final next =
+              (pendingRead != null && !_isTransferCanceled(transferId, sessionId))
+              ? await readAndStartNextCrypto()
+              : null;
+
+          final chunkBody = await current.crypto;
+          socket.add(_buildFrame(_frameTagChunk, chunkBody));
+          inFlightCrypto = next;
+
+          sentBytes += current.plainLen;
+
+          if (!usingReceiverProgress && sendThrottle.due()) {
+            final metrics = localRateTracker.sampleCumulative(
+              totalTransferredBytes: sentBytes,
+              totalSize: totalSize,
+            );
+            _updateTransfer(
+              transferId,
+              (t) => t.copyWith(
+                progress: (totalSize == 0 ? 0.95 : sentBytes / totalSize).clamp(0.0, 0.95),
+                speed: metrics.speed,
+                eta: metrics.eta,
+              ),
+            );
+          }
+
+          if (peerProtocolVersion >= 2) {
+            await enforceSendWindow();
+          }
+
+          if (_speedLimitBytesPerSec > 0) {
+            final waitMs = (current.plainLen / _speedLimitBytesPerSec * 1000).round();
+            if (waitMs > 1) {
+              await Future<void>.delayed(Duration(milliseconds: waitMs));
+            }
           }
         }
       }
 
       hashInput.close();
+      if (_isTransferCanceled(transferId, sessionId)) {
+        return _abortCanceledSend(transferId, byRecipient: false);
+      }
       final checksum = hashSink.digest.toString();
       final trailerBody = Uint8List.fromList(
         utf8.encode(jsonEncode({'sha256': checksum})),
@@ -984,14 +1335,8 @@ class TcpTransferService {
 
       await socket.flush();
 
-      if (_canceled.remove(transferId)) {
-        _updateTransfer(
-          transferId,
-          (t) => t.copyWith(
-            status: TransferStatus.canceled,
-            errorMessage: 'Canceled by sender.',
-          ),
-        );
+      if (_isTransferCanceled(transferId, sessionId)) {
+        return _abortCanceledSend(transferId, byRecipient: false);
       } else {
         final completion = await receiverResponse.future.timeout(
           const Duration(seconds: 30),
@@ -1000,19 +1345,31 @@ class TcpTransferService {
         final ok = completion['ok'] == true;
         if (!ok) {
           final reason = (completion['error']?.toString().trim() ?? 'Receiver reported transfer failure.');
-          final isCancelled = reason.contains('cancelled_by_recipient') || completion['error'] == 'cancelled_by_recipient';
-          final willRetry = !isCancelled && maxAttempts > attempt;
+          final isBySender = _isTransferCanceled(transferId, sessionId);
+          final isByRecipient =
+              canceledByRecipientSignal ||
+              reason.contains('cancelled_by_recipient') ||
+              completion['error'] == 'cancelled_by_recipient';
+          if (isBySender || isByRecipient) {
+            return _abortCanceledSend(
+              transferId,
+              byRecipient: isByRecipient && !isBySender,
+            );
+          }
+          final willRetry = maxAttempts > attempt;
+          if (willRetry) {
+            _discardRetryTransfer(transferId);
+            return _SendOutcome.retry;
+          }
           _updateTransfer(
             transferId,
             (t) => t.copyWith(
-              status: isCancelled ? TransferStatus.canceled : TransferStatus.failed,
-              errorMessage: isCancelled
-                  ? 'Cancelled by recipient.'
-                  : (willRetry ? '$reason Retrying...' : reason),
+              status: TransferStatus.failed,
+              errorMessage: reason,
             ),
           );
           _archiveTransfer(transferId);
-          return willRetry ? _SendOutcome.retry : _SendOutcome.finished;
+          return _SendOutcome.finished;
         }
         _updateTransfer(
           transferId,
@@ -1028,7 +1385,16 @@ class TcpTransferService {
       _archiveTransfer(transferId);
       return _SendOutcome.finished;
     } catch (error) {
-      final isCancelled = error.toString().contains('cancelled_by_recipient');
+      final isBySender = _isTransferCanceled(transferId, sessionId);
+      final isByRecipient =
+          canceledByRecipientSignal ||
+          error.toString().contains('cancelled_by_recipient');
+      if (isBySender || isByRecipient) {
+        return _abortCanceledSend(
+          transferId,
+          byRecipient: isByRecipient && !isBySender,
+        );
+      }
 
       // A certificate mismatch is only worth retrying if discovery now has
       // different data for this device (it re-announced with a new address
@@ -1058,14 +1424,17 @@ class TcpTransferService {
       final transientTlsFailure =
           !certificateMismatch && error is TlsException;
       final retryable =
-          !isCancelled &&
-          (error is SocketException ||
-              error is TimeoutException ||
-              transientTlsFailure ||
-              identityRefreshed ||
-              (error is FileSystemException &&
-                  error.message.contains('Unexpected EOF')));
+          error is SocketException ||
+          error is TimeoutException ||
+          transientTlsFailure ||
+          identityRefreshed ||
+          (error is FileSystemException &&
+              error.message.contains('Unexpected EOF'));
       final willRetry = retryable && maxAttempts > attempt;
+      if (willRetry) {
+        _discardRetryTransfer(transferId);
+        return _SendOutcome.retry;
+      }
 
       final reason = certificateMismatch
           ? 'Security check failed: the device at ${target.ipAddress} did not '
@@ -1078,56 +1447,140 @@ class TcpTransferService {
       _updateTransfer(
         transferId,
         (t) => t.copyWith(
-          status: isCancelled ? TransferStatus.canceled : TransferStatus.failed,
-          errorMessage: isCancelled
-              ? 'Cancelled by recipient.'
-              : (willRetry ? '$reason Retrying...' : reason),
+          status: TransferStatus.failed,
+          errorMessage: reason,
         ),
       );
       _archiveTransfer(transferId);
-      return willRetry ? _SendOutcome.retry : _SendOutcome.finished;
+      return _SendOutcome.finished;
     } finally {
+      _activeSendSockets.remove(transferId);
       await lineIterator?.cancel();
       await reader?.close();
       await socket?.close();
     }
   }
 
+  _SendOutcome _abortCanceledSend(
+    String transferId, {
+    required bool byRecipient,
+  }) {
+    _canceled.remove(transferId);
+    _updateTransfer(
+      transferId,
+      (t) => t.copyWith(
+        status: TransferStatus.canceled,
+        errorMessage: byRecipient ? 'Cancelled by recipient.' : 'Canceled by sender.',
+      ),
+    );
+    _archiveTransfer(transferId);
+    return _SendOutcome.canceled;
+  }
+
   void cancelTransfer(String transferId) {
     _canceled.add(transferId);
-  }
-
-  void cancelTransferSession(String sessionId) {
-    _canceledSessions.add(sessionId);
-  }
-
-  Future<void> cancelTransferByReceiver(String transferId) async {
-    _canceledByReceiver.add(transferId);
-    final socket = _activeReceiverSockets.remove(transferId);
+    final socket = _activeSendSockets.remove(transferId);
     if (socket != null) {
-      try {
-        socket.add(utf8.encode('${jsonEncode({'ok': false, 'error': 'cancelled_by_recipient'})}\n'));
-        await socket.flush();
-      } catch (_) {}
       try {
         socket.destroy();
       } catch (_) {}
     }
   }
 
+  void cancelTransferSession(String sessionId) {
+    _canceledSessions.add(sessionId);
+    final activeIds = _active.values
+        .where((t) => t.sessionId == sessionId && t.direction == TransferDirection.sent)
+        .map((t) => t.id)
+        .toList(growable: false);
+    for (final id in activeIds) {
+      cancelTransfer(id);
+    }
+  }
+
+  Future<void> cancelTransferByReceiver(String transferId) async {
+    _canceledByReceiver.add(transferId);
+    final decisionKey = _activeReceiverSessionKeys.remove(transferId);
+    if (decisionKey != null && decisionKey.isNotEmpty) {
+      _rememberSessionDecision(decisionKey, false);
+    }
+    final socket = _activeReceiverSockets.remove(transferId);
+    if (socket != null) {
+      try {
+        socket.add(utf8.encode('${jsonEncode({'ok': false, 'error': 'cancelled_by_recipient'})}\n'));
+        await socket.flush();
+        await socket.close();
+      } catch (_) {
+        try {
+          socket.destroy();
+        } catch (_) {}
+      }
+    }
+  }
+
   void _handleIncomingSocket(Socket socket) {
-    String headerLine = '';
     bool headerParsed = false;
+    bool awaitingKeyExchange = false;
+    Uint8List? pendingWrappingKey;
+    String? pendingTransferId;
+    String? pendingFileName;
+    int pendingSize = 0;
+    String? pendingFromDeviceName;
+    String? pendingSessionId;
+    int? pendingSessionFileCount;
+    int? pendingSessionFileIndex;
+    int? pendingSessionTotalBytes;
+    String? pendingChecksum;
     String? requestId;
     _IncomingTransfer? transfer;
     bool transferFinalized = false;
-    final accumulator = BytesBuilder(copy: false);
-    int? expectedPayloadLen;
+    final rxBuffer = _ByteStreamBuffer();
     // Defaults to legacy v1 (no `protocolVersion` field) for interop with a
     // sender that hasn't updated yet; set from the header once parsed.
     int protocolVersion = 1;
     final ackThrottle = _ProgressThrottle();
+    final uiThrottle = _ProgressThrottle();
+    var lastAckedBytes = 0;
     late final StreamSubscription<List<int>> subscription;
+
+    void emitReceiverProgress({bool forceAck = false}) {
+      if (transfer == null ||
+          transferFinalized ||
+          _canceledByReceiver.contains(transfer!.id)) {
+        return;
+      }
+      final written = transfer!.writtenBytes;
+      final shouldUiUpdate = forceAck || uiThrottle.due();
+      if (shouldUiUpdate) {
+        _updateTransfer(
+          transfer!.id,
+          (t) => t.copyWith(
+            progress: t.size == 0
+                ? 1
+                : (written / t.size).clamp(0.0, 0.99),
+            speed: transfer!.speedBytesPerSec,
+            eta: transfer!.eta,
+          ),
+        );
+      }
+      final delta = written - lastAckedBytes;
+      final shouldSendAck =
+          forceAck ||
+          (delta > 0 &&
+              (lastAckedBytes == 0 ||
+                  delta >= _ackBytesThreshold ||
+                  ackThrottle.due()));
+      if (shouldSendAck && delta > 0) {
+        lastAckedBytes = written;
+        try {
+          socket.add(
+            utf8.encode(
+              '${jsonEncode({'kind': 'progress_ack', 'transferId': transfer!.id, 'written': written})}\n',
+            ),
+          );
+        } catch (_) {}
+      }
+    }
 
     Future<void> abortInvalidFrame(String message) async {
       try {
@@ -1174,6 +1627,11 @@ class TcpTransferService {
     }
 
     Future<void> finalizeTransfer() async {
+      await transfer!.flushWrites();
+      if (transfer!.writeError != null) {
+        await abortInvalidFrame('Failed writing file to storage.');
+        return;
+      }
       await transfer!.close();
       final verified = await transfer!.verifySha();
       if (!verified) {
@@ -1222,28 +1680,34 @@ class TcpTransferService {
       (data) async {
         subscription.pause();
         try {
-          accumulator.add(data);
-          var buffer = accumulator.toBytes();
-          accumulator.clear();
+          rxBuffer.append(data);
 
-          while (buffer.isNotEmpty) {
+          while (rxBuffer.isNotEmpty) {
             if (!headerParsed) {
-              final nl = buffer.indexOf(10);
+              final nl = rxBuffer.indexOfByte(10);
               if (nl < 0) {
-                headerLine += utf8.decode(buffer, allowMalformed: true);
-                buffer = Uint8List(0);
-                continue;
+                if (rxBuffer.length > _maxIncomingHeaderBytes) {
+                  await socket.close();
+                  return;
+                }
+                break;
               }
-              headerLine += utf8.decode(
-                buffer.sublist(0, nl),
-                allowMalformed: true,
-              );
-              final remaining = buffer.sublist(nl + 1);
-              buffer = remaining;
+              if (nl > _maxIncomingHeaderBytes) {
+                await socket.close();
+                return;
+              }
+              final headerBytes = rxBuffer.consumeBytes(nl);
+              rxBuffer.consumeBytes(1); // drop '\n'
+              final headerLine = utf8.decode(headerBytes, allowMalformed: true);
 
               Map<String, dynamic> header;
               try {
-                header = jsonDecode(headerLine) as Map<String, dynamic>;
+                final decoded = jsonDecode(headerLine);
+                if (decoded is! Map) {
+                  await socket.close();
+                  return;
+                }
+                header = decoded.cast<String, dynamic>();
               } catch (_) {
                 await socket.close();
                 return;
@@ -1257,7 +1721,9 @@ class TcpTransferService {
                   'id': _localDeviceId,
                   'platform': _localDevicePlatform,
                   'type': _customDeviceIconName,
+                  'manufacturer': _localDeviceManufacturer,
                   'tls': _localTlsCertificateSha256,
+                  'protocolVersion': _protocolVersion,
                 };
                 try {
                   socket.add(utf8.encode('${jsonEncode(response)}\n'));
@@ -1303,55 +1769,97 @@ class TcpTransferService {
               final fileName = FileUtils.sanitizeFileName(
                 header['fileName'] as String? ?? 'incoming.bin',
               );
-              final size = header['size'] as int? ?? 0;
-              final wrappedKey = header['wrappedKey'] as String;
-              final wrappedIv = header['wrappedIv'] as String;
+              final rawSize = header['size'];
+              final size = rawSize is num ? rawSize.toInt() : -1;
+              final wrappedKeyRaw = header['wrappedKey'];
+              final wrappedIvRaw = header['wrappedIv'];
+              final senderEphPubRaw = header['senderEphemeralPub'];
               protocolVersion = (header['protocolVersion'] as num?)?.toInt() ?? 1;
-              // v1 carries the checksum in the header; v2 sends it in a
+              if (size < 0 ||
+                  wrappedKeyRaw is! String ||
+                  wrappedIvRaw is! String) {
+                await socket.close();
+                return;
+              }
+              final senderEphPub = senderEphPubRaw is String
+                  ? senderEphPubRaw.trim()
+                  : '';
+              final useEcdh =
+                  protocolVersion >= 3 && senderEphPub.isNotEmpty;
+              // v1 carries the checksum in the header; v2+ sends it in a
               // trailer frame after the last chunk (set on transfer below).
-              final checksum = protocolVersion >= 2 ? null : header['checksum'] as String?;
+              final checksum =
+                  protocolVersion >= 2 ? null : header['checksum'] as String?;
               final fromDeviceName =
                   header['fromDeviceName'] as String? ??
                   socket.remoteAddress.address;
-                final fromDeviceId =
+              final fromDeviceId =
                   (header['fromDeviceId']?.toString() ?? '').trim();
-                final advertisedSenderFingerprint =
+              final advertisedSenderFingerprint =
                   (header['fromTlsCertificateSha256']?.toString() ?? '')
-                    .trim()
-                    .toLowerCase();
-                final peerCertificateFingerprint =
+                      .trim()
+                      .toLowerCase();
+              final peerCertificateFingerprint =
                   socket is SecureSocket
-                  ? _fingerprintFromCertificate(socket.peerCertificate)
-                  : '';
-                if (advertisedSenderFingerprint.isNotEmpty &&
+                      ? _fingerprintFromCertificate(socket.peerCertificate)
+                      : '';
+              if (advertisedSenderFingerprint.isNotEmpty &&
                   peerCertificateFingerprint.isNotEmpty &&
                   !_constantTimeEquals(
-                  advertisedSenderFingerprint,
-                  peerCertificateFingerprint,
+                    advertisedSenderFingerprint,
+                    peerCertificateFingerprint,
                   )) {
                 socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
                 await socket.flush();
                 await socket.close();
                 return;
-                }
-                final effectiveSenderFingerprint =
+              }
+              final effectiveSenderFingerprint =
                   advertisedSenderFingerprint.isNotEmpty
-                  ? advertisedSenderFingerprint
-                  : peerCertificateFingerprint;
-              final sessionId = (header['sessionId']?.toString() ?? '').trim();
-              final sessionFileCount = (header['sessionFileCount'] as num?)
-                  ?.toInt();
-              final sessionFileIndex = (header['sessionFileIndex'] as num?)
-                  ?.toInt();
-              final sessionTotalBytes = (header['sessionTotalBytes'] as num?)
-                  ?.toInt();
-              final pairingCode = header['pairingCode'] as String?;
-              final sessionKey = _aes.unwrapSessionKey(
-                wrappedKey: wrappedKey,
-                wrappedIv: wrappedIv,
-              );
+                      ? advertisedSenderFingerprint
+                      : peerCertificateFingerprint;
               final transferId = header['transferId'] as String? ?? _uuid.v4();
               requestId = transferId;
+              if (!_verifyOptionalSenderSignature(
+                header: header,
+                kind: 'dropnet_transfer',
+                uniqueId: transferId,
+                deviceId: fromDeviceId,
+                effectiveFingerprint: effectiveSenderFingerprint,
+              )) {
+                socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
+                await socket.flush();
+                await socket.close();
+                return;
+              }
+              final sessionId = (header['sessionId']?.toString() ?? '').trim();
+              final sessionFileCount =
+                  (header['sessionFileCount'] as num?)?.toInt();
+              final sessionFileIndex =
+                  (header['sessionFileIndex'] as num?)?.toInt();
+              final sessionTotalBytes =
+                  (header['sessionTotalBytes'] as num?)?.toInt();
+              final pairingCode = header['pairingCode'] as String?;
+              Uint8List? legacySessionKey;
+              if (!useEcdh) {
+                if (wrappedKeyRaw.isEmpty || wrappedIvRaw.isEmpty) {
+                  socket.add(
+                    utf8.encode('${jsonEncode({'accepted': false})}\n'),
+                  );
+                  await socket.flush();
+                  await socket.close();
+                  return;
+                }
+                try {
+                  legacySessionKey = _aes.unwrapSessionKey(
+                    wrappedKey: wrappedKeyRaw,
+                    wrappedIv: wrappedIvRaw,
+                  );
+                } catch (_) {
+                  await socket.close();
+                  return;
+                }
+              }
 
               final decisionKey = _sessionDecisionKey(
                 fromAddress: socket.remoteAddress.address,
@@ -1378,8 +1886,8 @@ class TcpTransferService {
                   fromAddress: socket.remoteAddress.address,
                   fromDeviceName: fromDeviceName,
                   requestedAt: DateTime.now(),
-                    fromDeviceId: fromDeviceId.isEmpty ? null : fromDeviceId,
-                    fromTlsCertificateSha256: effectiveSenderFingerprint.isEmpty
+                  fromDeviceId: fromDeviceId.isEmpty ? null : fromDeviceId,
+                  fromTlsCertificateSha256: effectiveSenderFingerprint.isEmpty
                       ? null
                       : effectiveSenderFingerprint,
                   batchId: sessionId.isEmpty ? null : sessionId,
@@ -1409,15 +1917,178 @@ class TcpTransferService {
                 _rememberSessionDecision(decisionKey, accepted);
               }
 
-              socket.add(
-                utf8.encode('${jsonEncode({'accepted': accepted})}\n'),
-              );
               if (!accepted) {
+                try {
+                  socket.add(
+                    utf8.encode('${jsonEncode({'accepted': false})}\n'),
+                  );
+                  await socket.flush();
+                } catch (_) {}
                 await socket.close();
                 return;
               }
-              _activeReceiverSockets[transferId] = socket;
+              if (sessionId.isNotEmpty) {
+                _activeReceiverSessionKeys[transferId] = decisionKey;
+              }
 
+              final saveDir = _saveDirectory;
+              if (saveDir == null || saveDir.isEmpty) {
+                socket.destroy();
+                return;
+              }
+
+              final useTlsNativeV4Incoming =
+                  protocolVersion >= 4 &&
+        maxProtocolVersion >= 4 &&
+        header['tlsNative'] == true &&
+        socket is SecureSocket;
+
+    if (useTlsNativeV4Incoming) {
+      final savePath = FileUtils.resolveReceivedFileSavePath(
+        saveDir: saveDir,
+        fileName: fileName,
+        categorize: _categorizeFiles,
+      );
+      transfer = await _IncomingTransfer.create(
+        id: transferId,
+        file: File(savePath),
+        originalFileName: fileName,
+        expectedSize: size,
+        sessionKey: Uint8List(0),
+        expectedSha: checksum,
+        requireChecksum: true,
+      );
+      _activeReceiverSockets[transferId] = socket;
+      _active[transfer!.id] = TransferModel(
+        id: transfer!.id,
+        fileName: transfer!.originalFileName,
+        size: transfer!.expectedSize,
+        progress: 0,
+        speed: 0,
+        status: TransferStatus.transferring,
+        deviceName: fromDeviceName,
+        startedAt: DateTime.now(),
+        direction: TransferDirection.received,
+        localPath: transfer!.file.path,
+        sessionId: sessionId.isEmpty ? null : sessionId,
+        sessionFileCount: sessionFileCount,
+        sessionFileIndex: sessionFileIndex,
+        sessionTotalBytes: sessionTotalBytes,
+      );
+      _emitActive();
+      socket.add(
+        utf8.encode(
+          '${jsonEncode({'accepted': true, 'protocolVersion': _protocolVersion, 'tlsNative': true})}\n',
+        ),
+      );
+      headerParsed = true;
+    } else if (useEcdh) {
+                try {
+                  final recvEph = _aes.generateEphemeralKeyPair();
+                  pendingWrappingKey = _aes.deriveWrappingKey(
+                    ownPrivateKey: recvEph.privateKey,
+                    peerPublicKeyBase64: senderEphPub,
+                    saltContext: '$transferId|$fromDeviceId',
+                  );
+                  pendingTransferId = transferId;
+                  pendingFileName = fileName;
+                  pendingSize = size;
+                  pendingFromDeviceName = fromDeviceName;
+                  pendingSessionId = sessionId;
+                  pendingSessionFileCount = sessionFileCount;
+                  pendingSessionFileIndex = sessionFileIndex;
+                  pendingSessionTotalBytes = sessionTotalBytes;
+                  pendingChecksum = checksum;
+                  socket.add(
+                    utf8.encode(
+                      '${jsonEncode({
+                        'accepted': true,
+                        'protocolVersion': min(_protocolVersion, 3),
+                        'receiverEphemeralPub': recvEph.publicKeyBase64,
+                      })}\n',
+                    ),
+                  );
+                  _activeReceiverSockets[transferId] = socket;
+                  headerParsed = true;
+                  awaitingKeyExchange = true;
+                } catch (_) {
+                  await socket.close();
+                  return;
+                }
+              } else {
+                socket.add(utf8.encode('${jsonEncode({'accepted': true})}\n'));
+                _activeReceiverSockets[transferId] = socket;
+                final savePath = FileUtils.resolveReceivedFileSavePath(
+                  saveDir: saveDir,
+                  fileName: fileName,
+                  categorize: _categorizeFiles,
+                );
+                transfer = await _IncomingTransfer.create(
+                  id: transferId,
+                  file: File(savePath),
+                  originalFileName: fileName,
+                  expectedSize: size,
+                  sessionKey: legacySessionKey!,
+                  expectedSha: checksum,
+                  requireChecksum: protocolVersion >= 2,
+                );
+                _active[transfer!.id] = TransferModel(
+                  id: transfer!.id,
+                  fileName: transfer!.originalFileName,
+                  size: transfer!.expectedSize,
+                  progress: 0,
+                  speed: 0,
+                  status: TransferStatus.transferring,
+                  deviceName: fromDeviceName,
+                  startedAt: DateTime.now(),
+                  direction: TransferDirection.received,
+                  localPath: transfer!.file.path,
+                  sessionId: sessionId.isEmpty ? null : sessionId,
+                  sessionFileCount: sessionFileCount,
+                  sessionFileIndex: sessionFileIndex,
+                  sessionTotalBytes: sessionTotalBytes,
+                );
+                _emitActive();
+                headerParsed = true;
+              }
+            } else if (awaitingKeyExchange) {
+              final nl = rxBuffer.indexOfByte(10);
+              if (nl < 0) {
+                if (rxBuffer.length > _maxIncomingHeaderBytes) {
+                  await socket.close();
+                  return;
+                }
+                break;
+              }
+              if (nl > _maxIncomingHeaderBytes) {
+                await socket.close();
+                return;
+              }
+              final lineBytes = rxBuffer.consumeBytes(nl);
+              rxBuffer.consumeBytes(1);
+              Uint8List sessionKey;
+              try {
+                final decoded = jsonDecode(
+                  utf8.decode(lineBytes, allowMalformed: true),
+                );
+                if (decoded is! Map ||
+                    decoded['kind'] != 'dropnet_key_exchange' ||
+                    decoded['wrappedKey'] is! String ||
+                    decoded['wrappedIv'] is! String) {
+                  await socket.close();
+                  return;
+                }
+                sessionKey = _aes.unwrapSessionKeyWithKey(
+                  wrappedKey: decoded['wrappedKey'] as String,
+                  wrappedIv: decoded['wrappedIv'] as String,
+                  wrappingKey: pendingWrappingKey!,
+                );
+                pendingWrappingKey = null;
+              } catch (_) {
+                pendingWrappingKey = null;
+                await socket.close();
+                return;
+              }
               final saveDir = _saveDirectory;
               if (saveDir == null || saveDir.isEmpty) {
                 socket.destroy();
@@ -1425,17 +2096,17 @@ class TcpTransferService {
               }
               final savePath = FileUtils.resolveReceivedFileSavePath(
                 saveDir: saveDir,
-                fileName: fileName,
+                fileName: pendingFileName!,
                 categorize: _categorizeFiles,
               );
-              final outFile = File(savePath);
               transfer = await _IncomingTransfer.create(
-                id: transferId,
-                file: outFile,
-                originalFileName: fileName,
-                expectedSize: size,
+                id: pendingTransferId!,
+                file: File(savePath),
+                originalFileName: pendingFileName!,
+                expectedSize: pendingSize,
                 sessionKey: sessionKey,
-                expectedSha: checksum,
+                expectedSha: pendingChecksum,
+                requireChecksum: true,
               );
               _active[transfer!.id] = TransferModel(
                 id: transfer!.id,
@@ -1444,49 +2115,40 @@ class TcpTransferService {
                 progress: 0,
                 speed: 0,
                 status: TransferStatus.transferring,
-                deviceName: fromDeviceName,
+                deviceName: pendingFromDeviceName!,
                 startedAt: DateTime.now(),
                 direction: TransferDirection.received,
                 localPath: transfer!.file.path,
-                sessionId: sessionId.isEmpty ? null : sessionId,
-                sessionFileCount: sessionFileCount,
-                sessionFileIndex: sessionFileIndex,
-                sessionTotalBytes: sessionTotalBytes,
+                sessionId: (pendingSessionId ?? '').isEmpty
+                    ? null
+                    : pendingSessionId,
+                sessionFileCount: pendingSessionFileCount,
+                sessionFileIndex: pendingSessionFileIndex,
+                sessionTotalBytes: pendingSessionTotalBytes,
               );
               _emitActive();
-              headerParsed = true;
-              expectedPayloadLen = null;
+              awaitingKeyExchange = false;
             } else {
-              if (expectedPayloadLen == null) {
-                if (buffer.length < 4) {
-                  accumulator.add(buffer);
-                  buffer = Uint8List(0);
-                  continue;
-                }
-                expectedPayloadLen = ByteData.sublistView(
-                  buffer,
-                  0,
-                  4,
-                ).getUint32(0, Endian.big);
-                buffer = buffer.sublist(4);
+              if (rxBuffer.length < 4) {
+                break;
               }
-
-              if (buffer.length < expectedPayloadLen!) {
-                final lengthPrefix = ByteData(4)
-                  ..setUint32(0, expectedPayloadLen!, Endian.big);
-                accumulator.add(lengthPrefix.buffer.asUint8List());
-                accumulator.add(buffer);
-                buffer = Uint8List(0);
-                expectedPayloadLen = null;
-                continue;
+              final frameLen = rxBuffer.peekUint32BigEndian();
+              if (frameLen <= 0 || frameLen > _maxIncomingFrameBytes) {
+                await abortInvalidFrame('Invalid payload frame size received.');
+                break;
               }
-
-              final payload = buffer.sublist(0, expectedPayloadLen);
-              buffer = buffer.sublist(expectedPayloadLen!);
-              expectedPayloadLen = null;
+              if (rxBuffer.length < 4 + frameLen) {
+                break;
+              }
+              rxBuffer.consumeBytes(4);
+              final payload = rxBuffer.consumeBytes(frameLen);
 
               if (transfer == null) {
                 await socket.close();
+                break;
+              }
+              if (transferFinalized ||
+                  _canceledByReceiver.contains(transfer!.id)) {
                 break;
               }
 
@@ -1497,9 +2159,24 @@ class TcpTransferService {
                 }
                 final tag = payload[0];
                 if (tag == _frameTagTrailer) {
+                  await transfer!.flushWrites();
+                  if (transfer!.writeError != null) {
+                    await abortInvalidFrame('Failed writing file to storage.');
+                    break;
+                  }
+                  if (transferFinalized ||
+                      _canceledByReceiver.contains(transfer!.id)) {
+                    break;
+                  }
+                  emitReceiverProgress(forceAck: true);
                   Map<String, dynamic> trailer;
                   try {
-                    trailer = jsonDecode(utf8.decode(payload.sublist(1))) as Map<String, dynamic>;
+                    final decoded = jsonDecode(utf8.decode(payload.sublist(1)));
+                    if (decoded is! Map) {
+                      await abortInvalidFrame('Invalid trailer frame received.');
+                      break;
+                    }
+                    trailer = decoded.cast<String, dynamic>();
                   } catch (_) {
                     await abortInvalidFrame('Invalid trailer frame received.');
                     break;
@@ -1510,20 +2187,53 @@ class TcpTransferService {
                     );
                     break;
                   }
-                  transfer!.expectedSha = trailer['sha256'] as String?;
+                  final trailerSha = trailer['sha256'];
+                  if (trailerSha is! String || trailerSha.trim().isEmpty) {
+                    await abortInvalidFrame('Missing trailer checksum.');
+                    break;
+                  }
+                  transfer!.expectedSha = trailerSha;
                   await finalizeTransfer();
                   break;
+                }
+                if (tag == _frameTagRawChunk) {
+                  if (protocolVersion < 4 || socket is! SecureSocket) {
+                    await abortInvalidFrame('Unexpected raw chunk frame.');
+                    break;
+                  }
+                  final plain = Uint8List.sublistView(payload, 1);
+                  if (transfer!.acceptedBytes + plain.length >
+                      transfer!.expectedSize) {
+                    await abortInvalidFrame('Received more bytes than declared.');
+                    break;
+                  }
+                  transfer!.enqueueWrite(
+                    plain,
+                    onWritten: () => emitReceiverProgress(),
+                  );
+                  if (transfer!.pendingWriteBytes >=
+                      _maxQueuedReceiverWriteBytes) {
+                    await transfer!.flushWrites();
+                    if (transfer!.writeError != null) {
+                      await abortInvalidFrame('Failed writing file to storage.');
+                      break;
+                    }
+                  }
+                  continue;
                 }
                 if (tag != _frameTagChunk || payload.length < 1 + 16 + _chunkHashBytes + 1) {
                   await abortInvalidFrame('Invalid payload frame received.');
                   break;
                 }
-                final iv = Uint8List.fromList(payload.sublist(1, 17));
-                final expectedHash = Uint8List.fromList(
-                  payload.sublist(17, 17 + _chunkHashBytes),
+                final iv = Uint8List.sublistView(payload, 1, 17);
+                final expectedHash = Uint8List.sublistView(
+                  payload,
+                  17,
+                  17 + _chunkHashBytes,
                 );
-                final cipher = Uint8List.fromList(
-                  payload.sublist(17 + _chunkHashBytes),
+                final cipher = Uint8List.sublistView(
+                  payload,
+                  17 + _chunkHashBytes,
                 );
                 Uint8List plain;
                 try {
@@ -1538,7 +2248,19 @@ class TcpTransferService {
                   break;
                 }
 
+                if (transferFinalized ||
+                    _canceledByReceiver.contains(transfer!.id)) {
+                  break;
+                }
+                if (transfer!.writtenBytes + plain.length > transfer!.expectedSize) {
+                  await abortInvalidFrame('Received more bytes than declared.');
+                  break;
+                }
                 await transfer!.write(plain);
+                if (transferFinalized ||
+                    _canceledByReceiver.contains(transfer!.id)) {
+                  break;
+                }
                 if (ackThrottle.due()) {
                   _updateTransfer(
                     transfer!.id,
@@ -1548,11 +2270,15 @@ class TcpTransferService {
                       eta: transfer!.eta,
                     ),
                   );
-                  socket.add(utf8.encode('${jsonEncode({
-                    'kind': 'progress_ack',
-                    'transferId': transfer!.id,
-                    'written': transfer!.writtenBytes,
-                  })}\n'));
+                  try {
+                    socket.add(utf8.encode('${jsonEncode({
+                      'kind': 'progress_ack',
+                      'transferId': transfer!.id,
+                      'written': transfer!.writtenBytes,
+                    })}\n'));
+                  } catch (_) {
+                    break;
+                  }
                 }
                 continue;
               }
@@ -1563,12 +2289,15 @@ class TcpTransferService {
                 break;
               }
 
-              final iv = Uint8List.fromList(payload.sublist(0, 16));
-              final expectedPlainHash = Uint8List.fromList(
-                payload.sublist(16, 16 + _chunkHashBytes),
+              final iv = Uint8List.sublistView(payload, 0, 16);
+              final expectedPlainHash = Uint8List.sublistView(
+                payload,
+                16,
+                16 + _chunkHashBytes,
               );
-              final cipher = Uint8List.fromList(
-                payload.sublist(16 + _chunkHashBytes),
+              final cipher = Uint8List.sublistView(
+                payload,
+                16 + _chunkHashBytes,
               );
               Uint8List plain;
               try {
@@ -1583,6 +2312,10 @@ class TcpTransferService {
                 break;
               }
 
+              if (transfer!.writtenBytes + plain.length > transfer!.expectedSize) {
+                await abortInvalidFrame('Received more bytes than declared.');
+                break;
+              }
               await transfer!.write(plain);
               _updateTransfer(
                 transfer!.id,
@@ -1700,13 +2433,51 @@ class TcpTransferService {
       return;
     }
 
+    if (advertisedSenderFingerprint.isNotEmpty &&
+        peerCertificateFingerprint.isNotEmpty &&
+        !_constantTimeEquals(
+          advertisedSenderFingerprint,
+          peerCertificateFingerprint,
+        )) {
+      try {
+        socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
+        await socket.flush();
+        await socket.close();
+      } catch (_) {}
+      return;
+    }
+
     final effectiveSenderFingerprint = advertisedSenderFingerprint.isNotEmpty
         ? advertisedSenderFingerprint
         : peerCertificateFingerprint;
 
     if (fromDeviceId.isEmpty ||
         effectiveSenderFingerprint.isEmpty ||
-        pairingCode.length != 6) {
+        !_verifyOptionalSenderSignature(
+          header: header,
+          kind: 'dropnet_manual_disconnect_request',
+          uniqueId: requestId,
+          deviceId: fromDeviceId,
+          effectiveFingerprint: effectiveSenderFingerprint,
+        )) {
+      try {
+        socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
+        await socket.flush();
+        await socket.close();
+      } catch (_) {}
+      return;
+    }
+
+    if (fromDeviceId.isEmpty ||
+        effectiveSenderFingerprint.isEmpty ||
+        pairingCode.length != 6 ||
+        !_verifyOptionalSenderSignature(
+          header: header,
+          kind: 'dropnet_pairing_request',
+          uniqueId: requestId,
+          deviceId: fromDeviceId,
+          effectiveFingerprint: effectiveSenderFingerprint,
+        )) {
       try {
         socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
         await socket.flush();
@@ -1804,11 +2575,50 @@ class TcpTransferService {
       return;
     }
 
+    if (advertisedSenderFingerprint.isNotEmpty &&
+        peerCertificateFingerprint.isNotEmpty &&
+        !_constantTimeEquals(
+          advertisedSenderFingerprint,
+          peerCertificateFingerprint,
+        )) {
+      try {
+        socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
+        await socket.flush();
+        await socket.close();
+      } catch (_) {}
+      return;
+    }
+
     final effectiveSenderFingerprint = advertisedSenderFingerprint.isNotEmpty
         ? advertisedSenderFingerprint
         : peerCertificateFingerprint;
 
-    if (fromDeviceId.isEmpty || effectiveSenderFingerprint.isEmpty) {
+    if (fromDeviceId.isEmpty ||
+        effectiveSenderFingerprint.isEmpty ||
+        !_verifyOptionalSenderSignature(
+          header: header,
+          kind: 'dropnet_manual_disconnect_request',
+          uniqueId: requestId,
+          deviceId: fromDeviceId,
+          effectiveFingerprint: effectiveSenderFingerprint,
+        )) {
+      try {
+        socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
+        await socket.flush();
+        await socket.close();
+      } catch (_) {}
+      return;
+    }
+
+    if (fromDeviceId.isEmpty ||
+        effectiveSenderFingerprint.isEmpty ||
+        !_verifyOptionalSenderSignature(
+          header: header,
+          kind: 'dropnet_unpair_request',
+          uniqueId: requestId,
+          deviceId: fromDeviceId,
+          effectiveFingerprint: effectiveSenderFingerprint,
+        )) {
       socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
       await socket.flush();
       await socket.close();
@@ -1850,9 +2660,40 @@ class TcpTransferService {
     final advertisedSenderFingerprint = (header['fromTlsCertificateSha256']?.toString() ?? '').trim().toLowerCase();
     final peerCertificateFingerprint = socket is SecureSocket ? _fingerprintFromCertificate(socket.peerCertificate) : '';
 
+    if (advertisedSenderFingerprint.isNotEmpty &&
+        peerCertificateFingerprint.isNotEmpty &&
+        !_constantTimeEquals(
+          advertisedSenderFingerprint,
+          peerCertificateFingerprint,
+        )) {
+      try {
+        socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
+        await socket.flush();
+        await socket.close();
+      } catch (_) {}
+      return;
+    }
+
     final effectiveSenderFingerprint = advertisedSenderFingerprint.isNotEmpty
         ? advertisedSenderFingerprint
         : peerCertificateFingerprint;
+
+    if (fromDeviceId.isEmpty ||
+        effectiveSenderFingerprint.isEmpty ||
+        !_verifyOptionalSenderSignature(
+          header: header,
+          kind: 'dropnet_manual_disconnect_request',
+          uniqueId: requestId,
+          deviceId: fromDeviceId,
+          effectiveFingerprint: effectiveSenderFingerprint,
+        )) {
+      try {
+        socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
+        await socket.flush();
+        await socket.close();
+      } catch (_) {}
+      return;
+    }
 
     _remoteManualDisconnectNotices.insert(
       0,
@@ -1997,6 +2838,13 @@ class TcpTransferService {
     return jsonDecode(line) as Map<String, dynamic>;
   }
 
+  Uint8List _buildFrameHeader(int tag, int bodyLength) {
+    final header = Uint8List(5);
+    ByteData.sublistView(header).setUint32(0, 1 + bodyLength, Endian.big);
+    header[4] = tag;
+    return header;
+  }
+
   /// Builds `[4-byte big-endian length][1-byte frame tag][body]` as one
   /// contiguous buffer so callers only need a single `socket.add()`.
   Uint8List _buildFrame(int tag, Uint8List body) {
@@ -2021,11 +2869,15 @@ class TcpTransferService {
 
   void _archiveTransfer(String id) {
     _activeReceiverSockets.remove(id);
+    _activeReceiverSessionKeys.remove(id);
+    _activeSendSockets.remove(id);
     final transfer = _active.remove(id);
     if (transfer == null) {
       return;
     }
-    _completedController.add(transfer);
+    if (!_completedController.isClosed) {
+      _completedController.add(transfer);
+    }
     final duration = DateTime.now().difference(transfer.startedAt);
     _history.insert(
       0,
@@ -2040,11 +2892,16 @@ class TcpTransferService {
         localPath: transfer.localPath,
       ),
     );
-    _historyController.add(List<TransferHistoryEntry>.unmodifiable(_history));
+    if (!_historyController.isClosed) {
+      _historyController.add(List<TransferHistoryEntry>.unmodifiable(_history));
+    }
     _emitActive();
   }
 
   void _emitActive() {
+    if (_activeController.isClosed) {
+      return;
+    }
     _activeController.add(
       List<TransferModel>.unmodifiable(_active.values.toList()),
     );
@@ -2143,7 +3000,101 @@ class TcpTransferService {
         a.direction == b.direction;
   }
 
+  void _discardRetryTransfer(String id) {
+    _activeReceiverSockets.remove(id);
+    _activeReceiverSessionKeys.remove(id);
+    _activeSendSockets.remove(id);
+    if (_active.remove(id) != null) {
+      _emitActive();
+    }
+  }
+
+  Future<void> _attachSenderSignature({
+    required Map<String, dynamic> header,
+    required String kind,
+    required String uniqueId,
+    required String deviceId,
+    required String advertisedFingerprint,
+  }) async {
+    try {
+      final localFp = (await _tlsCertificates.readCertificateSha256Fingerprint())
+          .trim()
+          .toLowerCase();
+      if (localFp.isEmpty) {
+        return;
+      }
+      if (advertisedFingerprint.isNotEmpty &&
+          !_constantTimeEquals(localFp, advertisedFingerprint)) {
+        return;
+      }
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final pem = await _tlsCertificates.readCertificatePem();
+      final sig = await _tlsCertificates.signPayloadSha256Base64Url(
+        payload: '$kind|$uniqueId|$deviceId|$localFp|$ts',
+      );
+      header['timestampMs'] = ts;
+      header['senderCertificatePem'] = pem;
+      header['senderSignature'] = sig;
+    } catch (_) {
+      // Best-effort if local cert is unavailable in minimal mocks.
+    }
+  }
+
+  bool _verifyOptionalSenderSignature({
+    required Map<String, dynamic> header,
+    required String kind,
+    required String uniqueId,
+    required String deviceId,
+    required String effectiveFingerprint,
+  }) {
+    final hasSig = header.containsKey('senderSignature') ||
+        header.containsKey('senderCertificatePem');
+    if (!hasSig) {
+      return true;
+    }
+    final sig = header['senderSignature'];
+    final pem = header['senderCertificatePem'];
+    final tsRaw = header['timestampMs'];
+    if (sig is! String ||
+        sig.trim().isEmpty ||
+        pem is! String ||
+        pem.trim().isEmpty ||
+        tsRaw is! num) {
+      return false;
+    }
+    final tsMs = tsRaw.toInt();
+    final diff = DateTime.now()
+        .difference(DateTime.fromMillisecondsSinceEpoch(tsMs))
+        .abs();
+    if (diff > _maxControlClockSkew) {
+      return false;
+    }
+    final actualFp = _tlsCertificates
+        .readCertificateSha256FingerprintFromPem(pem)
+        .trim()
+        .toLowerCase();
+    if (actualFp.isEmpty) {
+      return false;
+    }
+    if (effectiveFingerprint.isNotEmpty &&
+        !_constantTimeEquals(actualFp, effectiveFingerprint)) {
+      return false;
+    }
+    final fpForPayload = effectiveFingerprint.isNotEmpty
+        ? effectiveFingerprint
+        : actualFp;
+    return _tlsCertificates.verifyPayloadSha256SignatureFromCertificate(
+      payload: '$kind|$uniqueId|$deviceId|$fpForPayload|$tsMs',
+      signatureBase64Url: sig,
+      certificatePem: pem,
+    );
+  }
+
   Future<void> dispose() async {
+    _activeServiceCount = (_activeServiceCount - 1).clamp(0, 1 << 30);
+    if (_activeServiceCount == 0) {
+      await CryptoIsolatePool.instance.disposeAll();
+    }
     for (final completer in _incomingDecisions.values) {
       if (!completer.isCompleted) {
         completer.complete(false);
@@ -2191,15 +3142,54 @@ class TcpTransferService {
         ? _fingerprintFromCertificate(socket.peerCertificate)
         : '';
 
+    if (advertisedSenderFingerprint.isNotEmpty &&
+        peerCertificateFingerprint.isNotEmpty &&
+        !_constantTimeEquals(
+          advertisedSenderFingerprint,
+          peerCertificateFingerprint,
+        )) {
+      try {
+        socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
+        await socket.flush();
+        await socket.close();
+      } catch (_) {}
+      return;
+    }
+
     final effectiveSenderFingerprint = advertisedSenderFingerprint.isNotEmpty
         ? advertisedSenderFingerprint
         : peerCertificateFingerprint;
+
+    if (fromDeviceId.isEmpty ||
+        effectiveSenderFingerprint.isEmpty ||
+        !_verifyOptionalSenderSignature(
+          header: header,
+          kind: 'dropnet_manual_disconnect_request',
+          uniqueId: requestId,
+          deviceId: fromDeviceId,
+          effectiveFingerprint: effectiveSenderFingerprint,
+        )) {
+      try {
+        socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
+        await socket.flush();
+        await socket.close();
+      } catch (_) {}
+      return;
+    }
 
     final fromDevicePlatform = header['fromDevicePlatform']?.toString() ?? 'other';
     final fromDeviceType = header['fromDeviceType']?.toString() ?? 'other';
     final fromPort = (header['fromPort'] as num?)?.toInt();
 
-    if (fromDeviceId.isEmpty || effectiveSenderFingerprint.isEmpty) {
+    if (fromDeviceId.isEmpty ||
+        effectiveSenderFingerprint.isEmpty ||
+        !_verifyOptionalSenderSignature(
+          header: header,
+          kind: 'dropnet_manual_connect_request',
+          uniqueId: requestId,
+          deviceId: fromDeviceId,
+          effectiveFingerprint: effectiveSenderFingerprint,
+        )) {
       try {
         socket.add(utf8.encode('${jsonEncode({'accepted': false})}\n'));
         await socket.flush();
@@ -2293,6 +3283,7 @@ class _IncomingTransfer {
     required this.expectedSize,
     required this.sessionKey,
     required this.expectedSha,
+    required this.requireChecksum,
     required this._sink,
   });
 
@@ -2301,25 +3292,24 @@ class _IncomingTransfer {
   final String originalFileName;
   final int expectedSize;
   final Uint8List sessionKey;
-  /// For protocol v1 this is known up front (from the header). For v2 it
+  /// For protocol v1 this is known up front (from the header). For v2+ it
   /// arrives in a trailer frame after the last chunk, so it's settable.
   String? expectedSha;
+  final bool requireChecksum;
   final RandomAccessFile _sink;
+  int acceptedBytes = 0;
   int writtenBytes = 0;
-  DateTime _speedTs = DateTime.now();
-  int _speedAccumulator = 0;
+  int pendingWriteBytes = 0;
+  Object? writeError;
+  Future<void> _writeQueue = Future<void>.value();
+  final _TransferRateTracker _rateTracker = _TransferRateTracker();
   double speedBytesPerSec = 0;
+  Duration? _lastEta;
   String? actualSha;
   final _IncrementalDigestSink _hashSink = _IncrementalDigestSink();
   late final ByteConversionSink _hashInput = sha256.startChunkedConversion(_hashSink);
 
-  Duration? get eta {
-    if (speedBytesPerSec <= 0) {
-      return null;
-    }
-    final remain = expectedSize - writtenBytes;
-    return Duration(seconds: (remain / speedBytesPerSec).round());
-  }
+  Duration? get eta => _lastEta;
 
   static Future<_IncomingTransfer> create({
     required String id,
@@ -2328,6 +3318,7 @@ class _IncomingTransfer {
     required int expectedSize,
     required Uint8List sessionKey,
     required String? expectedSha,
+    bool requireChecksum = false,
   }) async {
     await file.parent.create(recursive: true);
     final sink = await file.open(mode: FileMode.writeOnly);
@@ -2338,31 +3329,66 @@ class _IncomingTransfer {
       expectedSize: expectedSize,
       sessionKey: sessionKey,
       expectedSha: expectedSha,
+      requireChecksum: requireChecksum,
       sink: sink,
     );
   }
 
-  Future<void> write(Uint8List bytes) async {
-    await _sink.writeFrom(bytes);
+  void enqueueWrite(Uint8List bytes, {void Function()? onWritten}) {
+    acceptedBytes += bytes.length;
+    pendingWriteBytes += bytes.length;
     _hashInput.add(bytes);
-    writtenBytes += bytes.length;
-    _speedAccumulator += bytes.length;
-    final now = DateTime.now();
-    final ms = now.difference(_speedTs).inMilliseconds;
-    if (ms >= 500) {
-      speedBytesPerSec = _speedAccumulator / (ms / 1000);
-      _speedAccumulator = 0;
-      _speedTs = now;
+    _writeQueue = _writeQueue.then((_) async {
+      if (writeError != null) {
+        pendingWriteBytes = max(0, pendingWriteBytes - bytes.length);
+        return;
+      }
+      try {
+        await _sink.writeFrom(bytes);
+        pendingWriteBytes = max(0, pendingWriteBytes - bytes.length);
+        writtenBytes += bytes.length;
+        final metrics = _rateTracker.sampleCumulative(
+          totalTransferredBytes: writtenBytes,
+          totalSize: expectedSize,
+          minWindowMs: 250,
+        );
+        speedBytesPerSec = metrics.speed;
+        _lastEta = metrics.eta;
+        onWritten?.call();
+      } catch (e) {
+        pendingWriteBytes = max(0, pendingWriteBytes - bytes.length);
+        writeError ??= e;
+      }
+    });
+  }
+
+  Future<void> flushWrites() async {
+    await _writeQueue;
+  }
+
+  Future<void> write(Uint8List bytes) async {
+    enqueueWrite(bytes);
+    await flushWrites();
+    if (writeError != null) {
+      throw writeError!;
     }
   }
 
   Future<bool> verifySha() async {
+    await flushWrites();
     _hashInput.close();
     actualSha = _hashSink.digest.toString();
-    return expectedSha == null || actualSha == expectedSha;
+    final expected = expectedSha?.trim().toLowerCase();
+    if (expected == null || expected.isEmpty) {
+      return !requireChecksum;
+    }
+    return actualSha == expected;
   }
 
   Future<void> close() async {
+    try {
+      await flushWrites();
+    } catch (_) {}
     await _sink.close();
   }
 }
@@ -2389,14 +3415,86 @@ class _IncrementalDigestSink implements Sink<Digest> {
 /// just their byte source — is aligned.
 /// Result of one attempt to send a single file.
 enum _SendOutcome {
-  /// Done with this file (sent, failed for good, or cancelled).
+  /// Done with this file (sent or permanently failed).
   finished,
 
-  /// A transient failure; try this file again.
+  /// A transient network/transport failure; try this file again.
   retry,
 
-  /// The receiver rejected the session; don't offer the remaining files.
+  /// Peer only supports protocol v2 or lower; retry immediately in legacy mode.
+  retryLegacy,
+
+  /// The receiver rejected the session; don't offer the remaining files or retry.
   rejected,
+
+  /// Cancelled by sender or recipient; don't retry or offer remaining files.
+  canceled,
+}
+
+/// Linear growable byte ring/compacting buffer so incoming TCP socket reads
+/// run in amortized O(N) instead of copying accumulated bytes every packet.
+class _ByteStreamBuffer {
+  Uint8List _buf = Uint8List(64 * 1024);
+  int _head = 0;
+  int _tail = 0;
+
+  int get length => _tail - _head;
+  bool get isNotEmpty => _tail > _head;
+
+  void append(List<int> data) {
+    if (data.isEmpty) return;
+    final needed = length + data.length;
+    if (needed > _buf.length) {
+      var nextCap = _buf.length;
+      while (nextCap < needed) {
+        nextCap *= 2;
+      }
+      final next = Uint8List(nextCap);
+      if (isNotEmpty) {
+        next.setRange(0, length, _buf, _head);
+      }
+      _buf = next;
+      _tail = length;
+      _head = 0;
+    } else if (_tail + data.length > _buf.length) {
+      final unread = length;
+      if (unread > 0) {
+        _buf.setRange(0, unread, _buf, _head);
+      }
+      _head = 0;
+      _tail = unread;
+    }
+    _buf.setRange(_tail, _tail + data.length, data);
+    _tail += data.length;
+  }
+
+  int indexOfByte(int value) {
+    for (var i = _head; i < _tail; i++) {
+      if (_buf[i] == value) {
+        return i - _head;
+      }
+    }
+    return -1;
+  }
+
+  int peekUint32BigEndian() {
+    return ByteData.sublistView(_buf, _head, _head + 4).getUint32(0, Endian.big);
+  }
+
+  Uint8List consumeBytes(int count) {
+    final out = Uint8List.fromList(Uint8List.sublistView(_buf, _head, _head + count));
+    _head += count;
+    if (_head == _tail) {
+      _head = 0;
+      _tail = 0;
+    } else if (_head >= 64 * 1024 && _head * 2 >= _tail) {
+      final unread = length;
+      _buf.setRange(0, unread, _buf, _head);
+      _head = 0;
+      _tail = unread;
+    }
+    return out;
+  }
 }
 
 class _ProgressThrottle {
@@ -2409,5 +3507,49 @@ class _ProgressThrottle {
       return true;
     }
     return false;
+  }
+}
+
+class _TransferRateTracker {
+  _TransferRateTracker({DateTime? startedAt})
+    : _sampleTime = startedAt ?? DateTime.now(),
+      _lastProgressTime = startedAt ?? DateTime.now();
+
+  DateTime _sampleTime;
+  DateTime _lastProgressTime;
+  int _lastBytes = 0;
+  double _smoothedBytesPerSec = 0.0;
+
+  ({double speed, Duration? eta}) sampleCumulative({
+    required int totalTransferredBytes,
+    required int totalSize,
+    DateTime? now,
+    int minWindowMs = 150,
+    double smoothingFactor = 0.35,
+  }) {
+    final ts = now ?? DateTime.now();
+    final elapsedMs = ts.difference(_sampleTime).inMilliseconds;
+    final deltaBytes = totalTransferredBytes - _lastBytes;
+
+    if (deltaBytes > 0 && elapsedMs >= minWindowMs) {
+      final instant = deltaBytes / (elapsedMs / 1000.0);
+      _smoothedBytesPerSec = _smoothedBytesPerSec <= 0
+          ? instant
+          : (_smoothedBytesPerSec * (1.0 - smoothingFactor)) +
+                (instant * smoothingFactor);
+      _lastBytes = totalTransferredBytes;
+      _sampleTime = ts;
+      _lastProgressTime = ts;
+    } else if (deltaBytes > 0) {
+      _lastProgressTime = ts;
+    } else if (ts.difference(_lastProgressTime).inMilliseconds >= 2500) {
+      _smoothedBytesPerSec = 0.0;
+    }
+
+    final remaining = (totalSize - totalTransferredBytes).clamp(0, totalSize);
+    final eta = _smoothedBytesPerSec > 1.0
+        ? Duration(seconds: (remaining / _smoothedBytesPerSec).round())
+        : null;
+    return (speed: _smoothedBytesPerSec, eta: eta);
   }
 }

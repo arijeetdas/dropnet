@@ -83,7 +83,7 @@ flutter clean
 rm -rf build/linux
 rm -rf linux/flutter/ephemeral
 flutter pub get
-flutter build linux --release
+flutter build linux --release --obfuscate --split-debug-info=build/linux/symbols
 
 [[ -x "$BUILD_BUNDLE/$BINARY_NAME" ]] || fail "Missing built executable: $BUILD_BUNDLE/$BINARY_NAME"
 [[ -d "$BUILD_BUNDLE/data" ]] || fail "Missing Flutter data directory: $BUILD_BUNDLE/data"

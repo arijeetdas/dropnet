@@ -4,8 +4,9 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -21,6 +22,7 @@ import '../platform/share_intent_service.dart';
 import '../platform/android_saf_service.dart';
 import '../platform/android_storage_service.dart';
 import '../platform/device_environment.dart';
+import '../storage/history_database_service.dart';
 import '../networking/discovery_service.dart';
 import '../networking/temporary_link_share_service.dart';
 import '../networking/tcp_transfer_service.dart';
@@ -527,35 +529,39 @@ final mediaStoreServiceProvider = Provider<MediaStoreService>((ref) {
   return const MediaStoreService();
 });
 
-final appControllerProvider = StateNotifierProvider<AppController, AppState>((
-  ref,
-) {
-  return AppController(
-    discovery: ref.watch(discoveryServiceProvider),
-    transfer: ref.watch(tcpTransferServiceProvider),
-    web: ref.watch(webServerServiceProvider),
-    tempShare: ref.watch(temporaryLinkShareServiceProvider),
-    shareIntent: ref.watch(shareIntentServiceProvider),
-    mediaStore: ref.watch(mediaStoreServiceProvider),
-  );
+final historyDatabaseServiceProvider = Provider<HistoryDatabaseService>((ref) {
+  final db = HistoryDatabaseService();
+  ref.onDispose(() {
+    unawaited(db.close());
+  });
+  return db;
 });
 
-class AppController extends StateNotifier<AppState> {
-  AppController({
-    required this._discovery,
-    required this._transfer,
-    required this._web,
-    required this._tempShare,
-    required this._shareIntent,
-    required this._mediaStore,
-  }) : super(AppState.initial());
+final appControllerProvider = NotifierProvider<AppController, AppState>(
+  AppController.new,
+);
 
-  final DiscoveryService _discovery;
-  final TcpTransferService _transfer;
-  final WebServerService _web;
-  final TemporaryLinkShareService _tempShare;
-  final ShareIntentService _shareIntent;
-  final MediaStoreService _mediaStore;
+class AppController extends Notifier<AppState> {
+  late final DiscoveryService _discovery;
+  late final TcpTransferService _transfer;
+  late final WebServerService _web;
+  late final TemporaryLinkShareService _tempShare;
+  late final ShareIntentService _shareIntent;
+  late final MediaStoreService _mediaStore;
+  late final HistoryDatabaseService _historyDb;
+
+  @override
+  AppState build() {
+    _discovery = ref.read(discoveryServiceProvider);
+    _transfer = ref.read(tcpTransferServiceProvider);
+    _web = ref.read(webServerServiceProvider);
+    _tempShare = ref.read(temporaryLinkShareServiceProvider);
+    _shareIntent = ref.read(shareIntentServiceProvider);
+    _mediaStore = ref.read(mediaStoreServiceProvider);
+    _historyDb = ref.read(historyDatabaseServiceProvider);
+    ref.onDispose(_disposeResources);
+    return AppState.initial();
+  }
   final PrivateProfileManager _profileManager = PrivateProfileManager();
   SharedPreferences? _prefs;
   bool _updatingNetworkServices = false;
@@ -618,6 +624,7 @@ class AppController extends StateNotifier<AppState> {
   final Set<String> _processedRemoteUnpairNoticeIds = <String>{};
   final Set<String> _processedRemoteManualDisconnectNoticeIds = <String>{};
   final Set<String> _knownIncomingRequestIds = <String>{};
+  bool _scanningSubnet = false;
 
   Future<void> bootstrap() async {
     _prefs ??= await SharedPreferences.getInstance();
@@ -674,9 +681,7 @@ class AppController extends StateNotifier<AppState> {
         _prefs!.getInt(_maxIncomingRequestsKey) ?? 5;
     final restoredIncomingRequestTimeoutSeconds =
         _prefs!.getInt(_incomingRequestTimeoutSecondsKey) ?? 60;
-    _persistedHistory = _restoreHistory(
-      _prefs!.getStringList(_historyKey) ?? const <String>[],
-    );
+    _persistedHistory = await _loadHistory();
 
     final restoredAdvancedFeaturesEnabled = _prefs!.getBool(_advancedFeaturesEnabledKey) ?? false;
     final restoredParallelSendingEnabled = _prefs!.getBool(_parallelSendingEnabledKey) ?? false;
@@ -757,6 +762,7 @@ class AppController extends StateNotifier<AppState> {
       ),
     );
 
+    await _discovery.updateDeviceNumber(1000 + Random.secure().nextInt(9000));
     await _discovery.updatePairingModeEnabled(restoredRequirePairingCode);
     if (!restoredUseDefaultDeviceIcon) {
       await _discovery.updateCustomDeviceType(restoredCustomDeviceIcon);
@@ -872,21 +878,6 @@ class AppController extends StateNotifier<AppState> {
     if (effectiveQuickSaveMode != restoredQuickSaveMode) {
       unawaited(_saveQuickSaveMode(effectiveQuickSaveMode));
     }
-
-    // Defer device number update to avoid blocking startup
-    unawaited(
-      _discovery.updateDeviceNumber(1000 + Random().nextInt(9000)).then((_) {
-        state = state.copyWith(
-          localDeviceName: _discovery.deviceName,
-          localDeviceId: _discovery.deviceId,
-          localDeviceManufacturer: _discovery.manufacturerTag,
-          localDevicePlatform: _discovery.platformTag,
-          localDeviceCpuArchitecture: _discovery.cpuArchitectureTag,
-          localDeviceBaseName: _discovery.deviceBaseName,
-          localDeviceNumber: _discovery.deviceNumber,
-        );
-      }),
-    );
 
     // Defer stream subscriber setup to avoid blocking app startup
     unawaited(
@@ -1077,9 +1068,6 @@ class AppController extends StateNotifier<AppState> {
           continue;
         }
 
-        nextNotices.add(notice);
-        updated = true;
-
         final matchedDevice = state.devices.where(
           (d) {
             final key = d.deviceId.trim().isEmpty ? d.ipAddress : d.deviceId.trim();
@@ -1087,6 +1075,17 @@ class AppController extends StateNotifier<AppState> {
             return key.toLowerCase() == noticeKey.toLowerCase();
           },
         ).firstOrNull;
+        // Older builds labelled subnet-probed peers as manual and let the
+        // user "disconnect" them. If we only know this peer through normal
+        // discovery there was never a manual connection on our side: don't
+        // drop it from the list or tell the user one was disconnected.
+        if (matchedDevice != null && !_discovery.isManualDevice(matchedDevice)) {
+          continue;
+        }
+
+        nextNotices.add(notice);
+        updated = true;
+
         if (matchedDevice != null) {
           _discovery.removeManualDevice(matchedDevice);
         }
@@ -1204,7 +1203,7 @@ class AppController extends StateNotifier<AppState> {
   }
 
   bool isManualDevice(DeviceModel device) {
-    return _discovery.isManualDevice(device);
+    return state.manualConnectEnabled && _discovery.isManualDevice(device);
   }
 
   void removeManualDevice(DeviceModel device) {
@@ -1268,26 +1267,75 @@ class AppController extends StateNotifier<AppState> {
       platform: _discovery.platformTag,
       type: state.customDeviceIcon.name,
       tls: fingerprint,
+      manufacturer: _discovery.manufacturerTag,
     );
   }
 
   Future<DeviceModel> checkDirectDevice(String ip, int port) async {
-    return _transfer.checkDirectDevice(ip, port);
+    return _transfer.checkDirectDevice(
+      ip,
+      port,
+      userInitiatedDirectIp: state.manualConnectEnabled,
+    );
   }
 
   /// Fallback discovery for networks that block UDP broadcast/mDNS
-  /// multicast between clients (e.g. some ISP routers' "client isolation")
-  /// but still route ordinary unicast TCP between devices — the same reason
-  /// Web Mode and Manual Connect already work on such networks. Probes every
-  /// host address on the local /24 for DropNet's default port and merges any
-  /// that respond into the visible device list, exactly like a manually
-  /// added device. A no-op while Full Private Mode is on, since that mode's
-  /// entire point is to not be discoverable by anything standard.
+  /// multicast between clients (or recover peers that vanished during mobile
+  /// Wi-Fi sleep). First probes recently seen peer endpoints in <350ms, then
+  /// gently sweeps the /24 subnet in small non-blocking batches so UI frames
+  /// on iOS/Android stay responsive. A no-op while Full Private Mode is on.
   Future<void> scanLocalSubnetForDevices() async {
-    if (state.fullPrivateModeEnabled) {
+    if (state.fullPrivateModeEnabled || _scanningSubnet) {
       return;
     }
+    _scanningSubnet = true;
     try {
+      final knownIps = state.devices
+          .map((d) => d.ipAddress.trim())
+          .where((ip) => ip.isNotEmpty)
+          .toSet();
+      final knownIds = state.devices.map((d) => d.deviceId.trim()).toSet();
+
+      void recordProbed(DeviceModel? device) {
+        if (device == null || device.deviceId == _discovery.deviceId) {
+          return;
+        }
+        final devId = device.deviceId.trim();
+        final devIp = device.ipAddress.trim();
+        if (knownIds.contains(devId) || knownIps.contains(devIp)) {
+          return;
+        }
+        knownIds.add(devId);
+        knownIps.add(devIp);
+        _discovery.addProbedDevice(device);
+      }
+
+      // 1) Fast unicast recovery of recently known LAN peers.
+      final remembered = _discovery.knownPeerEndpoints
+          .where((peer) => !knownIps.contains(peer.ip))
+          .toList(growable: false);
+      if (remembered.isNotEmpty) {
+        final fastResults = await Future.wait(
+          remembered.map((peer) async {
+            try {
+              return await _transfer.checkDirectDevice(
+                peer.ip,
+                peer.listeningPort,
+                connectTimeout: const Duration(milliseconds: 350),
+                responseTimeout: const Duration(milliseconds: 350),
+                userInitiatedDirectIp: false,
+              );
+            } catch (_) {
+              return null;
+            }
+          }),
+        );
+        for (final device in fastResults) {
+          recordProbed(device);
+        }
+      }
+
+      // 2) Gentle /24 subnet sweep skipping IPs already present in state.devices.
       final localIp = await _discovery.getLocalIp();
       final parts = localIp.split('.');
       if (parts.length != 4) {
@@ -1296,11 +1344,11 @@ class AppController extends StateNotifier<AppState> {
       final selfLastOctet = int.tryParse(parts[3]);
       final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
 
-      const perProbeTimeout = Duration(milliseconds: 500);
-      const batchSize = 32;
+      const perProbeTimeout = Duration(milliseconds: 350);
+      const batchSize = 12;
       final candidates = [
         for (var i = 1; i <= 254; i++)
-          if (i != selfLastOctet) '$prefix.$i',
+          if (i != selfLastOctet && !knownIps.contains('$prefix.$i')) '$prefix.$i',
       ];
 
       for (var i = 0; i < candidates.length; i += batchSize) {
@@ -1316,6 +1364,7 @@ class AppController extends StateNotifier<AppState> {
                 TcpTransferService.defaultPort,
                 connectTimeout: perProbeTimeout,
                 responseTimeout: perProbeTimeout,
+                userInitiatedDirectIp: false,
               );
             } catch (_) {
               return null;
@@ -1323,19 +1372,15 @@ class AppController extends StateNotifier<AppState> {
           }),
         );
         for (final device in results) {
-          if (device == null || device.deviceId == _discovery.deviceId) {
-            continue;
-          }
-          final alreadyKnown = state.devices.any(
-            (d) => d.deviceId == device.deviceId || d.ipAddress == device.ipAddress,
-          );
-          if (alreadyKnown) {
-            continue;
-          }
-          _discovery.addManualDevice(device);
+          recordProbed(device);
         }
+        // Yield briefly between batches so UI animations never stutter on iOS.
+        await Future<void>.delayed(const Duration(milliseconds: 10));
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _scanningSubnet = false;
+    }
   }
 
   int getActiveListeningPort() {
@@ -1763,13 +1808,10 @@ class AppController extends StateNotifier<AppState> {
 
   Future<void> refreshNearbyDevices() async {
     await _discovery.refreshNow();
-    // The normal broadcast/mDNS refresh is fast; only fall back to the
-    // slower subnet probe if it genuinely found nobody, e.g. on a network
-    // that blocks broadcast/multicast between clients but still routes
-    // ordinary unicast (see scanLocalSubnetForDevices).
-    if (state.devices.isEmpty) {
-      await scanLocalSubnetForDevices();
-    }
+    // Always run gentle unicast/subnet fallback on explicit refresh (skipping
+    // already-visible IPs) so a vanished peer reappears even when other peers
+    // remain online in state.devices.
+    await scanLocalSubnetForDevices();
   }
 
   /// Just the fast broadcast/mDNS re-announce, deliberately without the
@@ -1793,12 +1835,26 @@ class AppController extends StateNotifier<AppState> {
     _transfer.cancelTransfer(id);
   }
 
-  Future<void> cancelTransferSession(String sessionId) async {
-    final sessionItems = state.transferSessionItems.where((t) => t.sessionId == sessionId).toList();
+  Future<void> cancelTransferSession(String sessionId) {
+    return cancelTransferSessions([sessionId]);
+  }
+
+  Future<void> cancelTransferSessions(Iterable<String> sessionIds) async {
+    final targetIds = sessionIds
+        .map((id) => id.trim())
+        .where((id) => id.isNotEmpty)
+        .toSet();
+    if (targetIds.isEmpty) return;
+
+    final sessionItems = state.transferSessionItems
+        .where((t) => t.sessionId != null && targetIds.contains(t.sessionId))
+        .toList();
     if (sessionItems.isEmpty) return;
 
-    // Tell the TCP layer to stop queuing new files for this session
-    _transfer.cancelTransferSession(sessionId);
+    // Tell the TCP layer to stop queuing new files for all active sessions.
+    for (final sessionId in targetIds) {
+      _transfer.cancelTransferSession(sessionId);
+    }
 
     for (final item in sessionItems) {
       if (item.status == TransferStatus.transferring ||
@@ -1811,15 +1867,16 @@ class AppController extends StateNotifier<AppState> {
       }
     }
 
-    // Mark all non-terminal items as cancelled
+    // Mark every non-terminal session item as cancelled immediately in the map.
     for (final item in sessionItems) {
-      // Mark every non-terminal session item as cancelled immediately in the map
       if (!_isTerminalStatus(item.status)) {
         final current = _transferSessionMap[item.id];
         if (current != null) {
           _transferSessionMap[item.id] = current.copyWith(
             status: TransferStatus.canceled,
-            errorMessage: 'Cancelled by recipient.',
+            errorMessage: item.direction == TransferDirection.received
+                ? 'Cancelled by recipient.'
+                : 'Cancelled by sender.',
           );
         }
       }
@@ -1850,6 +1907,7 @@ class AppController extends StateNotifier<AppState> {
       _prefs?.setBool(_fullPrivateModeEnabledKey, false);
       _prefs?.setInt(_privateDiscoveryPortKey, 45454);
       _prefs?.setInt(_privateListeningPortKey, TcpTransferService.defaultPort);
+      _discovery.clearManualDevices();
       unawaited(_updateNetworkServices());
     } else {
       state = state.copyWith(advancedFeaturesEnabled: true);
@@ -1865,6 +1923,9 @@ class AppController extends StateNotifier<AppState> {
   void setManualConnectEnabled(bool value) {
     state = state.copyWith(manualConnectEnabled: value);
     _prefs?.setBool(_manualConnectEnabledKey, value);
+    if (!value) {
+      _discovery.clearManualDevices();
+    }
   }
 
   void setSemiPrivateModeEnabled(bool value) {
@@ -1925,6 +1986,7 @@ class AppController extends StateNotifier<AppState> {
     await _prefs!.setBool(_fullPrivateModeEnabledKey, false);
     await _prefs!.setInt(_privateDiscoveryPortKey, 45454);
     await _prefs!.setInt(_privateListeningPortKey, TcpTransferService.defaultPort);
+    _discovery.clearManualDevices();
 
     await _updateNetworkServices();
   }
@@ -2121,6 +2183,22 @@ class AppController extends StateNotifier<AppState> {
     await CacheCleanupService.sweepOnResumeIfDue(
       dropNetRootDirectory: state.downloadDirectory,
     );
+  }
+
+  /// Recovers discovery/listener sockets after OS sleep or app backgrounding
+  /// (critical on iOS/Android where suspended UDP/TCP sockets silently die)
+  /// alongside routine cache cleanup.
+  Future<void> onAppResumed() async {
+    await Future.wait<void>([
+      runAutomaticCacheCleanupIfDue(),
+      _discovery.ensureHealthyAfterResume(),
+      if (state.downloadDirectory.isNotEmpty)
+        _transfer.ensureReceiverHealthyAfterResume(
+          saveDirectory: state.downloadDirectory,
+          port: getActiveListeningPort(),
+          categorizeFiles: state.categorizeReceivedFiles,
+        ),
+    ]);
   }
 
   /// User-triggered "Clear App Cache" action from Advanced Settings: an
@@ -2366,7 +2444,10 @@ class AppController extends StateNotifier<AppState> {
     _tcpHistory = const [];
     _webHistory = const [];
     _persistedHistory = const [];
-    await _saveHistory(const <TransferHistoryEntry>[]);
+    final clearedInDb = await _historyDb.clearAll();
+    if (!clearedInDb) {
+      await _saveHistory(const <TransferHistoryEntry>[]);
+    }
     _emitCombinedHistory();
   }
 
@@ -2384,7 +2465,10 @@ class AppController extends StateNotifier<AppState> {
         .where((entry) => entry.direction != direction)
         .toList(growable: false);
 
-    await _saveHistory(_persistedHistory);
+    final clearedInDb = await _historyDb.clearByDirection(direction);
+    if (!clearedInDb) {
+      await _saveHistory(_persistedHistory);
+    }
     _emitCombinedHistory();
   }
 
@@ -2402,7 +2486,10 @@ class AppController extends StateNotifier<AppState> {
     _persistedHistory = _persistedHistory
         .where((item) => !_sameHistoryEntry(item, entry))
         .toList(growable: false);
-    await _saveHistory(_persistedHistory);
+    final removedInDb = await _historyDb.removeEntry(entry);
+    if (!removedInDb) {
+      await _saveHistory(_persistedHistory);
+    }
     _emitCombinedHistory();
   }
 
@@ -2690,6 +2777,7 @@ class AppController extends StateNotifier<AppState> {
 
 
   void _emitCombinedHistory() {
+    final previous = _persistedHistory;
     final all = <TransferHistoryEntry>[
       ..._persistedHistory,
       ..._tcpHistory,
@@ -2703,9 +2791,26 @@ class AppController extends StateNotifier<AppState> {
       }
     }
     deduped.sort((a, b) => b.date.compareTo(a.date));
+    final newlyAdded = deduped
+        .where(
+          (entry) => !previous.any((prev) => _sameHistoryEntry(prev, entry)),
+        )
+        .toList(growable: false);
     _persistedHistory = deduped;
-    unawaited(_saveHistory(deduped));
+    if (newlyAdded.isNotEmpty) {
+      unawaited(_persistNewHistoryEntries(newlyAdded, deduped));
+    }
     state = state.copyWith(history: deduped);
+  }
+
+  Future<void> _persistNewHistoryEntries(
+    List<TransferHistoryEntry> added,
+    List<TransferHistoryEntry> fullFallback,
+  ) async {
+    final ok = await _historyDb.upsertEntries(added);
+    if (!ok) {
+      await _saveHistory(fullFallback);
+    }
   }
 
   Future<void> _enqueueTransferPreviewIfEligible(TransferModel transfer) async {
@@ -3017,7 +3122,7 @@ class AppController extends StateNotifier<AppState> {
   bool _sameHistoryEntry(TransferHistoryEntry a, TransferHistoryEntry b) {
     return a.fileName == b.fileName &&
         a.size == b.size &&
-        a.date == b.date &&
+        a.date.millisecondsSinceEpoch == b.date.millisecondsSinceEpoch &&
         a.deviceName == b.deviceName &&
         a.status == b.status &&
         a.duration == b.duration &&
@@ -3041,7 +3146,99 @@ class AppController extends StateNotifier<AppState> {
     return restored;
   }
 
+  Future<File?> _historyFile() async {
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      return File(p.join(supportDir.path, 'dropnet_history.json'));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<TransferHistoryEntry>> _loadHistory() async {
+    final dbEntries = await _historyDb.loadAll();
+    final legacyFile = await _historyFile();
+    final legacyFileEntries = <TransferHistoryEntry>[];
+    if (legacyFile != null) {
+      try {
+        if (await legacyFile.exists()) {
+          final raw = await legacyFile.readAsString();
+          final decoded = jsonDecode(raw);
+          if (decoded is List) {
+            for (final item in decoded) {
+              if (item is Map) {
+                final entry = TransferHistoryEntry.fromJson(
+                  item.cast<String, dynamic>(),
+                );
+                if (entry != null) {
+                  legacyFileEntries.add(entry);
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    final legacyPrefsRaw = _prefs?.getStringList(_historyKey) ?? const <String>[];
+    final legacyPrefsEntries = _restoreHistory(legacyPrefsRaw);
+
+    if (dbEntries != null) {
+      final toMigrate = <TransferHistoryEntry>[
+        ...legacyFileEntries,
+        ...legacyPrefsEntries,
+      ];
+      if (toMigrate.isNotEmpty) {
+        final migrated = await _historyDb.upsertEntries(toMigrate);
+        if (migrated) {
+          if (legacyFile != null && await legacyFile.exists()) {
+            try {
+              await legacyFile.delete();
+            } catch (_) {}
+          }
+          if (legacyPrefsRaw.isNotEmpty) {
+            try {
+              await _prefs?.remove(_historyKey);
+            } catch (_) {}
+          }
+          return await _historyDb.loadAll() ?? dbEntries;
+        }
+      }
+      return dbEntries;
+    }
+
+    // Fallback path when SQLite is unavailable on the current platform/test.
+    if (legacyFileEntries.isNotEmpty) {
+      legacyFileEntries.sort((a, b) => b.date.compareTo(a.date));
+      return legacyFileEntries;
+    }
+
+    if (legacyFile != null && legacyPrefsEntries.isNotEmpty) {
+      await _saveHistory(legacyPrefsEntries);
+      try {
+        await _prefs?.remove(_historyKey);
+      } catch (_) {}
+    }
+    return legacyPrefsEntries;
+  }
+
   Future<void> _saveHistory(List<TransferHistoryEntry> history) async {
+    final file = await _historyFile();
+    if (file != null) {
+      try {
+        await file.parent.create(recursive: true);
+        final payload = jsonEncode(
+          history.map((entry) => entry.toJson()).toList(growable: false),
+        );
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(payload);
+        if (await file.exists()) {
+          await file.delete();
+        }
+        await tmp.rename(file.path);
+        return;
+      } catch (_) {}
+    }
     _prefs ??= await SharedPreferences.getInstance();
     final encoded = history
         .map((entry) => jsonEncode(entry.toJson()))
@@ -3299,8 +3496,7 @@ class AppController extends StateNotifier<AppState> {
     return null;
   }
 
-  @override
-  void dispose() {
+  void _disposeResources() {
     _devicesSub?.cancel();
     _activeSub?.cancel();
     _completedTransferSub?.cancel();
@@ -3319,6 +3515,5 @@ class AppController extends StateNotifier<AppState> {
     _tempShareSub?.cancel();
     _sharedPayloadSub?.cancel();
     _sharedImportSub?.cancel();
-    super.dispose();
   }
 }

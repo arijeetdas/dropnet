@@ -77,8 +77,18 @@
     link._dnTimer = setTimeout(function () { link.classList.remove('is-started'); }, 2600);
   });
 
+  var ICONS = {
+    ok: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 3 3 5-6"/></svg>',
+    error: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></svg>',
+    info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5v.01"/></svg>'
+  };
+
+  var hasCountdown = false;
+  var countdownExpired = false;
+
   // Expiry countdowns: <dd data-countdown data-expires-at="ms" data-started-at="ms">.
   document.querySelectorAll('[data-countdown]').forEach(function (el) {
+    hasCountdown = true;
     var expiresAt = Number(el.getAttribute('data-expires-at'));
     var startedAt = Number(el.getAttribute('data-started-at')) || Date.now();
     var bar = document.querySelector('[data-countdown-bar]');
@@ -95,18 +105,190 @@
         bar.style.setProperty('--p', Math.max(0, Math.min(1, (expiresAt - Date.now()) / total)).toFixed(4));
       }
       if (remaining > 0) setTimeout(tick, 1000);
-      else if (holder) holder.classList.add('dn-expired');
+      else {
+        countdownExpired = true;
+        if (holder) holder.classList.add('dn-expired');
+        showConnectionEnded('expired');
+      }
     }
     tick();
   });
 
-  // Toasts.
-  var ICONS = {
-    ok: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 3 3 5-6"/></svg>',
-    error: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></svg>',
-    info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5v.01"/></svg>'
-  };
+  // Instant disconnect / expiry popup shared across Web Portal, Temporary Share, and PIN Gate.
+  var connectionPopupShown = false;
+  var pageUnloading = false;
+  var statusCheckInFlight = false;
+  var statusConfirmTimer = null;
+  var eventSource = null;
 
+  window.addEventListener('beforeunload', function () {
+    pageUnloading = true;
+    if (statusConfirmTimer) { clearTimeout(statusConfirmTimer); statusConfirmTimer = null; }
+  });
+  window.addEventListener('pagehide', function () {
+    pageUnloading = true;
+    if (statusConfirmTimer) { clearTimeout(statusConfirmTimer); statusConfirmTimer = null; }
+  });
+
+  function inferDefaultReason() {
+    return (hasCountdown && countdownExpired) ? 'expired' : 'closed';
+  }
+
+  function showConnectionEnded(reason) {
+    if (pageUnloading || connectionPopupShown) return;
+    connectionPopupShown = true;
+    if (statusConfirmTimer) { clearTimeout(statusConfirmTimer); statusConfirmTimer = null; }
+    if (eventSource) {
+      try { eventSource.close(); } catch (_) {}
+      eventSource = null;
+    }
+
+    var isExpired = reason === 'expired';
+    var eyebrowText = isExpired ? 'Session ended' : 'Disconnected';
+    var titleText = isExpired ? 'Connection expired' : 'Connection closed';
+    var primaryText = isExpired ? 'The connection has expired.' : 'The connection has been closed.';
+    var detailText = isExpired
+      ? 'This link reached its time limit and is no longer active.'
+      : 'The host ended this session. You can close this page or reload if a new session starts.';
+
+    var existing = document.getElementById('dnConnectionOverlay');
+    if (existing) existing.remove();
+
+    var overlay = document.createElement('div');
+    overlay.id = 'dnConnectionOverlay';
+    overlay.className = 'dn-overlay dn-overlay--top';
+    overlay.setAttribute('role', 'alertdialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'dnConnectionTitle');
+
+    var dialog = document.createElement('div');
+    dialog.className = 'dn-dialog';
+
+    var head = document.createElement('div');
+    head.className = 'dn-dialog-head';
+
+    var icon = document.createElement('span');
+    icon.className = 'dn-dialog-icon dn-dialog-icon--danger';
+    icon.innerHTML = ICONS.error;
+
+    var headCopy = document.createElement('div');
+    var eyebrow = document.createElement('p');
+    eyebrow.className = 'dn-eyebrow';
+    eyebrow.style.marginBottom = '4px';
+    eyebrow.textContent = eyebrowText;
+    var title = document.createElement('h2');
+    title.className = 'dn-title';
+    title.id = 'dnConnectionTitle';
+    title.textContent = titleText;
+    headCopy.appendChild(eyebrow);
+    headCopy.appendChild(title);
+
+    head.appendChild(icon);
+    head.appendChild(headCopy);
+
+    var lead = document.createElement('p');
+    lead.className = 'dn-lead';
+    lead.style.marginBottom = '8px';
+    lead.textContent = primaryText;
+
+    var hint = document.createElement('p');
+    hint.className = 'dn-muted';
+    hint.textContent = detailText;
+
+    var actions = document.createElement('div');
+    actions.className = 'dn-actions';
+
+    var dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'dn-btn dn-btn--outline';
+    dismissBtn.textContent = 'Dismiss';
+    dismissBtn.addEventListener('click', function () {
+      overlay.remove();
+    });
+
+    var reloadBtn = document.createElement('button');
+    reloadBtn.type = 'button';
+    reloadBtn.className = 'dn-btn dn-btn--primary';
+    reloadBtn.textContent = 'Reload page';
+    reloadBtn.addEventListener('click', function () {
+      location.reload();
+    });
+
+    actions.appendChild(dismissBtn);
+    actions.appendChild(reloadBtn);
+
+    dialog.appendChild(head);
+    dialog.appendChild(lead);
+    dialog.appendChild(hint);
+    dialog.appendChild(actions);
+    overlay.appendChild(dialog);
+    document.body.appendChild(overlay);
+    reloadBtn.focus();
+
+    try {
+      window.dispatchEvent(new CustomEvent('dropnet:connection-ended', { detail: { reason: isExpired ? 'expired' : 'closed' } }));
+    } catch (_) {}
+  }
+
+  function probeConnectionStatus(confirmIfDown) {
+    if (pageUnloading || connectionPopupShown || statusCheckInFlight) return;
+    statusCheckInFlight = true;
+    fetch('/_dropnet/status', { cache: 'no-store' })
+      .then(function (res) {
+        if (!res.ok) {
+          showConnectionEnded(inferDefaultReason());
+          return null;
+        }
+        return res.json();
+      })
+      .then(function (data) {
+        if (data && data.active === false) {
+          showConnectionEnded(data.reason === 'expired' ? 'expired' : 'closed');
+        }
+      })
+      .catch(function () {
+        if (pageUnloading || connectionPopupShown) return;
+        if (!confirmIfDown) {
+          showConnectionEnded(inferDefaultReason());
+          return;
+        }
+        statusConfirmTimer = setTimeout(function () {
+          statusConfirmTimer = null;
+          probeConnectionStatus(false);
+        }, 180);
+      })
+      .finally(function () {
+        statusCheckInFlight = false;
+      });
+  }
+
+  function startConnectionMonitor() {
+    if (typeof EventSource === 'undefined') return;
+    try {
+      eventSource = new EventSource('/_dropnet/events');
+    } catch (_) {
+      eventSource = null;
+      return;
+    }
+    eventSource.addEventListener('closed', function (event) {
+      var reason = inferDefaultReason();
+      try {
+        var data = JSON.parse(event.data || '{}');
+        if (data && (data.reason === 'expired' || data.reason === 'closed')) {
+          reason = data.reason;
+        }
+      } catch (_) {}
+      showConnectionEnded(reason);
+    });
+    eventSource.onerror = function () {
+      if (pageUnloading || connectionPopupShown) return;
+      probeConnectionStatus(true);
+    };
+  }
+
+  startConnectionMonitor();
+
+  // Toasts.
   function toast(message, tone) {
     var host = document.getElementById('dnToasts');
     if (!host) return;
@@ -125,5 +307,5 @@
     }, tone === 'error' ? 5200 : 3400);
   }
 
-  window.DropNet = { toast: toast };
+  window.DropNet = { toast: toast, showConnectionEnded: showConnectionEnded, probeConnectionStatus: probeConnectionStatus };
 })();

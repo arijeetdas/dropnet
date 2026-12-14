@@ -81,6 +81,23 @@ class MainActivity : FlutterFragmentActivity() {
 	// long enough to trigger an ANR if done on the main thread, so it always
 	// runs here instead.
 	private val shareExecutor = Executors.newSingleThreadExecutor()
+	private val ioExecutor = Executors.newFixedThreadPool(2)
+
+	private inline fun runAsyncIo(
+		result: MethodChannel.Result,
+		crossinline work: () -> Any?,
+	) {
+		ioExecutor.execute {
+			try {
+				val value = work()
+				mainThreadHandler.post { result.success(value) }
+			} catch (error: Exception) {
+				mainThreadHandler.post {
+					result.error("IO_FAILED", error.message ?: "Native I/O operation failed", null)
+				}
+			}
+		}
+	}
 
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
@@ -280,8 +297,9 @@ class MainActivity : FlutterFragmentActivity() {
 							result.success(false)
 							return@setMethodCallHandler
 						}
-						val saved = runCatching { saveFileToMediaStore(path) }.getOrDefault(false)
-						result.success(saved)
+						runAsyncIo(result) {
+							runCatching { saveFileToMediaStore(path) }.getOrDefault(false)
+						}
 					}
 
 					"openFileExternally" -> {
@@ -413,7 +431,7 @@ class MainActivity : FlutterFragmentActivity() {
 						openDocumentTreeLauncher.launch(intent)
 					}
 					"listPersistedTrees" -> {
-						result.success(listPersistedTrees())
+						runAsyncIo(result) { listPersistedTrees() }
 					}
 					"releasePersistedTree" -> {
 						val uriString = call.argument<String>("uri")?.trim().orEmpty()
@@ -421,55 +439,62 @@ class MainActivity : FlutterFragmentActivity() {
 							result.success(false)
 							return@setMethodCallHandler
 						}
-						val released = runCatching {
-							val uri = Uri.parse(uriString)
-							contentResolver.releasePersistableUriPermission(
-								uri,
-								Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-							)
-							true
-						}.getOrDefault(false)
-						result.success(released)
+						runAsyncIo(result) {
+							runCatching {
+								val uri = Uri.parse(uriString)
+								contentResolver.releasePersistableUriPermission(
+									uri,
+									Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+								)
+								true
+							}.getOrDefault(false)
+						}
 					}
 					"listTreeEntries" -> {
 						val treeUri = call.argument<String>("treeUri")?.trim().orEmpty()
 						val relativePath = call.argument<String>("relativePath")?.trim().orEmpty()
-						val entries = runCatching { listTreeEntries(treeUri, relativePath) }.getOrDefault(emptyList())
-						result.success(entries)
+						runAsyncIo(result) {
+							runCatching { listTreeEntries(treeUri, relativePath) }.getOrDefault(emptyList())
+						}
 					}
 					"existsInTree" -> {
 						val treeUri = call.argument<String>("treeUri")?.trim().orEmpty()
 						val relativePath = call.argument<String>("relativePath")?.trim().orEmpty()
-						result.success(runCatching { resolveDocument(treeUri, relativePath, createDirs = false) != null }.getOrDefault(false))
+						runAsyncIo(result) {
+							runCatching { resolveDocument(treeUri, relativePath, createDirs = false) != null }.getOrDefault(false)
+						}
 					}
 					"fileSizeInTree" -> {
 						val treeUri = call.argument<String>("treeUri")?.trim().orEmpty()
 						val relativePath = call.argument<String>("relativePath")?.trim().orEmpty()
-						val size = runCatching {
-							resolveDocument(treeUri, relativePath, createDirs = false)?.length() ?: -1L
-						}.getOrDefault(-1L)
-						result.success(size)
+						runAsyncIo(result) {
+							runCatching {
+								resolveDocument(treeUri, relativePath, createDirs = false)?.length() ?: -1L
+							}.getOrDefault(-1L)
+						}
 					}
 					"modificationTimeInTree" -> {
 						val treeUri = call.argument<String>("treeUri")?.trim().orEmpty()
 						val relativePath = call.argument<String>("relativePath")?.trim().orEmpty()
-						val modifiedAt = runCatching {
-							resolveDocument(treeUri, relativePath, createDirs = false)?.lastModified() ?: 0L
-						}.getOrDefault(0L)
-						result.success(modifiedAt)
+						runAsyncIo(result) {
+							runCatching {
+								resolveDocument(treeUri, relativePath, createDirs = false)?.lastModified() ?: 0L
+							}.getOrDefault(0L)
+						}
 					}
 					"readFileFromTree" -> {
 						val treeUri = call.argument<String>("treeUri")?.trim().orEmpty()
 						val relativePath = call.argument<String>("relativePath")?.trim().orEmpty()
-						val bytes = runCatching {
-							val doc = resolveDocument(treeUri, relativePath, createDirs = false)
-							if (doc == null || doc.isDirectory) {
-								null
-							} else {
-								contentResolver.openInputStream(doc.uri)?.use { input -> input.readBytes() }
-							}
-						}.getOrNull()
-						result.success(bytes)
+						runAsyncIo(result) {
+							runCatching {
+								val doc = resolveDocument(treeUri, relativePath, createDirs = false)
+								if (doc == null || doc.isDirectory) {
+									null
+								} else {
+									contentResolver.openInputStream(doc.uri)?.use { input -> input.readBytes() }
+								}
+							}.getOrNull()
+						}
 					}
 					"writeFileToTree" -> {
 						val treeUri = call.argument<String>("treeUri")?.trim().orEmpty()
@@ -479,26 +504,27 @@ class MainActivity : FlutterFragmentActivity() {
 							result.success(false)
 							return@setMethodCallHandler
 						}
-						val wrote = runCatching {
-							writeFileToTree(treeUri, relativePath, bytes)
-						}.getOrDefault(false)
-						result.success(wrote)
+						runAsyncIo(result) {
+							runCatching { writeFileToTree(treeUri, relativePath, bytes) }.getOrDefault(false)
+						}
 					}
 					"createDirectoryInTree" -> {
 						val treeUri = call.argument<String>("treeUri")?.trim().orEmpty()
 						val relativePath = call.argument<String>("relativePath")?.trim().orEmpty()
-						val ok = runCatching {
-							resolveDocument(treeUri, relativePath, createDirs = true, directoryHint = true) != null
-						}.getOrDefault(false)
-						result.success(ok)
+						runAsyncIo(result) {
+							runCatching {
+								resolveDocument(treeUri, relativePath, createDirs = true, directoryHint = true) != null
+							}.getOrDefault(false)
+						}
 					}
 					"deleteFromTree" -> {
 						val treeUri = call.argument<String>("treeUri")?.trim().orEmpty()
 						val relativePath = call.argument<String>("relativePath")?.trim().orEmpty()
-						val ok = runCatching {
-							resolveDocument(treeUri, relativePath, createDirs = false)?.delete() == true
-						}.getOrDefault(false)
-						result.success(ok)
+						runAsyncIo(result) {
+							runCatching {
+								resolveDocument(treeUri, relativePath, createDirs = false)?.delete() == true
+							}.getOrDefault(false)
+						}
 					}
 					"renameInTree" -> {
 						val treeUri = call.argument<String>("treeUri")?.trim().orEmpty()
@@ -508,11 +534,12 @@ class MainActivity : FlutterFragmentActivity() {
 							result.success(false)
 							return@setMethodCallHandler
 						}
-						val ok = runCatching {
-							val doc = resolveDocument(treeUri, fromRelativePath, createDirs = false)
-							doc?.renameTo(toName) == true
-						}.getOrDefault(false)
-						result.success(ok)
+						runAsyncIo(result) {
+							runCatching {
+								val doc = resolveDocument(treeUri, fromRelativePath, createDirs = false)
+								doc?.renameTo(toName) == true
+							}.getOrDefault(false)
+						}
 					}
 					else -> result.notImplemented()
 				}
@@ -538,6 +565,7 @@ class MainActivity : FlutterFragmentActivity() {
 	override fun onDestroy() {
 		appsExecutor.shutdownNow()
 		shareExecutor.shutdownNow()
+		ioExecutor.shutdownNow()
 		super.onDestroy()
 	}
 
@@ -1205,6 +1233,9 @@ class MainActivity : FlutterFragmentActivity() {
 		val packageManager = applicationContext.packageManager
 		val apps = packageManager.getInstalledApplications(PackageManager.GET_META_DATA)
 		val output = mutableListOf<Map<String, Any?>>()
+		val iconCacheDir = File(applicationContext.cacheDir, "app_icon_cache").apply {
+			if (!exists()) mkdirs()
+		}
 
 		for (appInfo in apps) {
 			val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
@@ -1215,15 +1246,38 @@ class MainActivity : FlutterFragmentActivity() {
 			val apkPath = appInfo.sourceDir ?: continue
 			val appName = packageManager.getApplicationLabel(appInfo)?.toString()?.trim().orEmpty()
 			val resolvedName = if (appName.isEmpty()) appInfo.packageName else appName
-			val iconBytes = runCatching {
-				drawableToPngBytes(packageManager.getApplicationIcon(appInfo))
-			}.getOrNull()
+			val pkgInfo = runCatching { packageManager.getPackageInfo(appInfo.packageName, 0) }.getOrNull()
+			val versionName = pkgInfo?.versionName ?: ""
+			val versionCode = if (pkgInfo != null) {
+				if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pkgInfo.longVersionCode
+				else @Suppress("DEPRECATION") pkgInfo.versionCode.toLong()
+			} else 0L
+
+			val safePkg = appInfo.packageName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+			val iconFile = File(iconCacheDir, "${safePkg}_$versionCode.png")
+			var iconPath: String? = null
+			var iconBytes: ByteArray? = null
+			if (iconFile.exists() && iconFile.length() > 0L) {
+				iconPath = iconFile.absolutePath
+			} else {
+				val bytes = runCatching {
+					drawableToPngBytes(packageManager.getApplicationIcon(appInfo), maxSize = 96)
+				}.getOrNull()
+				if (bytes != null && bytes.isNotEmpty()) {
+					val savedToFile = runCatching {
+						iconFile.writeBytes(bytes)
+						true
+					}.getOrDefault(false)
+					if (savedToFile) {
+						iconPath = iconFile.absolutePath
+					} else {
+						iconBytes = bytes
+					}
+				}
+			}
 
 			val apkFile = java.io.File(apkPath)
 			val apkSize = if (apkFile.exists()) apkFile.length() else 0L
-			val versionName = runCatching {
-				packageManager.getPackageInfo(appInfo.packageName, 0).versionName ?: ""
-			}.getOrElse { "" }
 
 			output.add(
 				mapOf(
@@ -1231,6 +1285,7 @@ class MainActivity : FlutterFragmentActivity() {
 					"packageName" to appInfo.packageName,
 					"apkPath" to apkPath,
 					"isSystemApp" to isSystem,
+					"iconPath" to iconPath,
 					"iconBytes" to iconBytes,
 					"versionName" to versionName,
 					"apkSize" to apkSize,
@@ -1379,15 +1434,23 @@ class MainActivity : FlutterFragmentActivity() {
 		}.getOrDefault(false)
 	}
 
-	private fun drawableToPngBytes(drawable: Drawable): ByteArray {
-		val width = if (drawable.intrinsicWidth > 0) drawable.intrinsicWidth else 96
-		val height = if (drawable.intrinsicHeight > 0) drawable.intrinsicHeight else 96
+	private fun drawableToPngBytes(drawable: Drawable, maxSize: Int = 192): ByteArray {
+		val rawW = if (drawable.intrinsicWidth > 0) drawable.intrinsicWidth else 96
+		val rawH = if (drawable.intrinsicHeight > 0) drawable.intrinsicHeight else 96
+		val scale = if (rawW > maxSize || rawH > maxSize) {
+			minOf(maxSize.toFloat() / rawW, maxSize.toFloat() / rawH)
+		} else {
+			1.0f
+		}
+		val width = (rawW * scale).toInt().coerceAtLeast(1)
+		val height = (rawH * scale).toInt().coerceAtLeast(1)
 		val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
 		val canvas = Canvas(bitmap)
 		drawable.setBounds(0, 0, canvas.width, canvas.height)
 		drawable.draw(canvas)
 		val stream = ByteArrayOutputStream()
 		bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+		bitmap.recycle()
 		return stream.toByteArray()
 	}
 
