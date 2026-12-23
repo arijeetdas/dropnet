@@ -1,0 +1,153 @@
+name: 'Release: Android'
+
+# Every upload uses `archive: false`, so each artifact is the APK file itself.
+on:
+  workflow_dispatch:
+    inputs:
+      skip_verify:
+        description: 'Skip analyze & test verification before building'
+        type: boolean
+        default: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  version:
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.extract.outputs.version }}
+      build_number: ${{ steps.extract.outputs.build_number }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Extract Version
+        id: extract
+        run: |
+          FULL_VERSION=$(grep '^version:' pubspec.yaml | sed 's/version: //' | tr -d '\r')
+          VERSION=$(echo "$FULL_VERSION" | cut -d '+' -f 1)
+          BUILD_NUMBER=$(echo "$FULL_VERSION" | cut -d '+' -f 2)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Detected version: $VERSION (build $BUILD_NUMBER)"
+
+  verify:
+    needs: version
+    if: ${{ !inputs.skip_verify }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Run Rust Core Tests
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - name: Analyze & Run Tests
+        run: |
+          flutter analyze --no-fatal-infos
+          flutter test
+
+  build-android:
+    needs: [version, verify]
+    if: ${{ always() && needs.version.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
+    runs-on: ubuntu-26.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      # Read by android/app/build.gradle.kts. Every release must be signed
+      # with this same key, or Android refuses to install it as an update.
+      DROPNET_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      DROPNET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      DROPNET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust (Android targets)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Set Up Release Signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$DROPNET_KEYSTORE_PASSWORD" ] || [ -z "$DROPNET_KEY_ALIAS" ]; then
+            echo "::error::Release signing secrets are missing (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/dropnet-release.jks"
+          echo "DROPNET_KEYSTORE_PATH=$RUNNER_TEMP/dropnet-release.jks" >> "$GITHUB_ENV"
+
+      - name: Build Universal APK
+        run: flutter build apk --release --obfuscate --split-debug-info=build/app/outputs/symbols/android
+
+      - name: Build Split-per-ABI APKs
+        run: flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/app/outputs/symbols/android-abi
+
+      - name: Rename APKs
+        run: |
+          cd build/app/outputs/flutter-apk
+          cp app-release.apk DropNet-v${VERSION}-Universal.apk
+          cp app-arm64-v8a-release.apk DropNet-v${VERSION}-arm64-v8a.apk
+          cp app-armeabi-v7a-release.apk DropNet-v${VERSION}-armeabi-v7a.apk
+          cp app-x86_64-release.apk DropNet-v${VERSION}-x86_64.apk
+
+      - name: Upload Universal APK
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: build/app/outputs/flutter-apk/DropNet-v${{ env.VERSION }}-Universal.apk
+
+      - name: Upload arm64-v8a APK
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: build/app/outputs/flutter-apk/DropNet-v${{ env.VERSION }}-arm64-v8a.apk
+
+      - name: Upload armeabi-v7a APK
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: build/app/outputs/flutter-apk/DropNet-v${{ env.VERSION }}-armeabi-v7a.apk
+
+      - name: Upload x86_64 APK
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: build/app/outputs/flutter-apk/DropNet-v${{ env.VERSION }}-x86_64.apk

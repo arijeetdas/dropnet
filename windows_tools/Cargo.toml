@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "common",
+    "installer",
+    "updater",
+    "uninstaller",
+]
+
+[workspace.package]
+version = "2.7.0"
+edition = "2021"
+authors = ["Arijeet Das"]
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

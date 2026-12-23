@@ -1,0 +1,18 @@
+[package]
+name = "dropnet_updater"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Updater"
+path = "src/main.rs"
+
+[dependencies]
+dropnet_win_common = { path = "../common" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.31"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

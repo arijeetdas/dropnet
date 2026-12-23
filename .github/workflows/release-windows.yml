@@ -1,0 +1,174 @@
+name: 'Release: Windows'
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_verify:
+        description: 'Skip analyze & test verification before building'
+        type: boolean
+        default: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  version:
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.extract.outputs.version }}
+      build_number: ${{ steps.extract.outputs.build_number }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Extract Version
+        id: extract
+        run: |
+          FULL_VERSION=$(grep '^version:' pubspec.yaml | sed 's/version: //' | tr -d '\r')
+          VERSION=$(echo "$FULL_VERSION" | cut -d '+' -f 1)
+          BUILD_NUMBER=$(echo "$FULL_VERSION" | cut -d '+' -f 2)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Detected version: $VERSION (build $BUILD_NUMBER)"
+
+  verify:
+    needs: version
+    if: ${{ !inputs.skip_verify }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Run Rust Core Tests
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - name: Analyze & Run Tests
+        run: |
+          flutter analyze --no-fatal-infos
+          flutter test
+
+  build-windows:
+    needs: [version, verify]
+    if: ${{ always() && needs.version.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build_number }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust (Windows target)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Build Windows Lifecycle Suite (Installer, Updater, Uninstaller)
+        run: |
+          cargo test --manifest-path windows_tools/Cargo.toml
+          cargo build --release --manifest-path windows_tools/Cargo.toml
+
+      - name: Build Windows Release
+        run: flutter build windows --release --obfuscate --split-debug-info=build/windows/symbols
+
+      - name: Package Windows Portable ZIP, Web Installer & Update Manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = 'build/windows/x64/runner/Release'
+          $toolsDir = 'windows_tools/target/release'
+          if (-not (Test-Path "$releaseDir/dropnet.exe")) {
+            throw "Missing built executable: $releaseDir/dropnet.exe"
+          }
+          foreach ($bin in @('DropNet-Setup.exe', 'Updater.exe', 'Uninstaller.exe')) {
+            if (-not (Test-Path "$toolsDir/$bin")) {
+              throw "Missing Windows lifecycle binary: $toolsDir/$bin"
+            }
+          }
+
+          $stageRoot = 'dist/windows/stage'
+          $appDir = "$stageRoot/DropNet"
+          $zipPath = "dist/windows/DropNet-v$($env:VERSION)-Windows-x64.zip"
+          $installerPath = 'dist/windows/DropNet-Windows-Installer.exe'
+          $manifestPath = 'dist/windows/latest.json'
+
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          if (Test-Path $installerPath) { Remove-Item -Force $installerPath }
+
+          New-Item -ItemType Directory -Path $appDir -Force | Out-Null
+          Copy-Item -Path "$releaseDir/*" -Destination $appDir -Recurse -Force
+          # Bundle Updater.exe and Uninstaller.exe inside DropNet (NOT DropNet-Setup.exe).
+          Copy-Item -Path "$toolsDir/Updater.exe" -Destination "$appDir/Updater.exe" -Force
+          Copy-Item -Path "$toolsDir/Uninstaller.exe" -Destination "$appDir/Uninstaller.exe" -Force
+
+          Compress-Archive `
+            -Path $appDir `
+            -DestinationPath $zipPath `
+            -CompressionLevel Optimal `
+            -Force
+
+          Copy-Item -Path "$toolsDir/DropNet-Setup.exe" -Destination $installerPath -Force
+
+          $zipInfo = Get-Item $zipPath
+          $sha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = [ordered]@{
+            version = $env:VERSION
+            buildNumber = [int]$env:BUILD_NUMBER
+            zipUrl = "https://dropnet.arijeet.in/assets/windows/DropNet-v$($env:VERSION)-Windows-x64.zip"
+            sha256 = $sha256
+            sizeBytes = $zipInfo.Length
+            releaseNotesUrl = "https://dropnet.arijeet.in/updates/windows/$($env:BUILD_NUMBER)"
+            windowsChangelog = @()
+            commonChangelog = @()
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $manifestPath -Encoding UTF8
+
+          Write-Host "Created $zipPath ($($zipInfo.Length) bytes, sha256=$sha256)"
+          Write-Host "Created $installerPath ($((Get-Item $installerPath).Length) bytes)"
+
+      - name: Upload Windows ZIP Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: dist/windows/DropNet-v${{ env.VERSION }}-Windows-x64.zip
+
+      - name: Upload Windows Web Installer Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: dist/windows/DropNet-Windows-Installer.exe
+
+      - name: Upload Windows Update Manifest (latest.json)
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: dist/windows/latest.json

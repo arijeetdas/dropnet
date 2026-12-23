@@ -67,3 +67,4 @@ app.*.map.json
 
 # Rust build artifacts
 rust/target/
+windows_tools/target/

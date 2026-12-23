@@ -821,7 +821,42 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   String _platformDisplayName() => DeviceEnvironment.platformDisplayName;
 
+  Future<File?> _resolveWindowsUpdaterExecutable(Directory exeDir) async {
+    final sep = Platform.pathSeparator;
+    final candidates = <File>[
+      File('${exeDir.path}${sep}Updater.exe'),
+      if (kDebugMode) ...[
+        File('${Directory.current.path}${sep}windows_tools${sep}target${sep}release${sep}Updater.exe'),
+        File('${Directory.current.path}${sep}windows_tools${sep}target${sep}debug${sep}Updater.exe'),
+      ],
+    ];
+    for (final candidate in candidates) {
+      if (await candidate.exists()) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
   Future<void> _launchUpdatesWebsite() async {
+    if (!kIsWeb && Platform.isWindows) {
+      try {
+        final exeDir = File(Platform.resolvedExecutable).parent;
+        final updaterExe = await _resolveWindowsUpdaterExecutable(exeDir);
+        if (updaterExe != null) {
+          await Process.start(
+            updaterExe.path,
+            ['--install-dir', exeDir.path],
+            workingDirectory: exeDir.path,
+            mode: ProcessStartMode.detached,
+          );
+          return;
+        }
+      } catch (_) {
+        // Fall back to external browser link if Updater.exe cannot be spawned.
+      }
+    }
+
     final state = ref.read(appControllerProvider);
     final uri = await UpdateLink.build(cpuArchitecture: state.localDeviceCpuArchitecture);
     await launchUrl(uri, mode: LaunchMode.externalApplication);

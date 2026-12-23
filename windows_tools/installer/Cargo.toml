@@ -1,0 +1,19 @@
+[package]
+name = "dropnet_setup"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "DropNet-Setup"
+path = "src/main.rs"
+
+[dependencies]
+dropnet_win_common = { path = "../common" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.31"
+rfd = "0.15"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

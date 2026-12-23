@@ -1,0 +1,129 @@
+name: 'Release: macOS'
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_verify:
+        description: 'Skip analyze & test verification before building'
+        type: boolean
+        default: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  version:
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.extract.outputs.version }}
+      build_number: ${{ steps.extract.outputs.build_number }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Extract Version
+        id: extract
+        run: |
+          FULL_VERSION=$(grep '^version:' pubspec.yaml | sed 's/version: //' | tr -d '\r')
+          VERSION=$(echo "$FULL_VERSION" | cut -d '+' -f 1)
+          BUILD_NUMBER=$(echo "$FULL_VERSION" | cut -d '+' -f 2)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Detected version: $VERSION (build $BUILD_NUMBER)"
+
+  verify:
+    needs: version
+    if: ${{ !inputs.skip_verify }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Run Rust Core Tests
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - name: Analyze & Run Tests
+        run: |
+          flutter analyze --no-fatal-infos
+          flutter test
+
+  build-macos:
+    needs: [version, verify]
+    if: ${{ always() && needs.version.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust (macOS targets)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Build macOS Release
+        run: flutter build macos --release --obfuscate --split-debug-info=build/macos/symbols
+
+      - name: Create ZIP Package
+        run: |
+          cd build/macos/Build/Products/Release
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            DropNet.app \
+            DropNet-v${VERSION}-macOS.zip
+
+      - name: Install create-dmg
+        run: brew install create-dmg
+
+      - name: Create DMG Package
+        run: |
+          cd build/macos/Build/Products/Release
+          rm -f DropNet-v${VERSION}-macOS.dmg
+
+          create-dmg \
+            --volname "DropNet" \
+            --window-size 800 500 \
+            --icon-size 128 \
+            --app-drop-link 600 200 \
+            DropNet-v${VERSION}-macOS.dmg \
+            DropNet.app
+
+      - name: Upload ZIP Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: build/macos/Build/Products/Release/DropNet-v${{ env.VERSION }}-macOS.zip
+
+      - name: Upload DMG Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: build/macos/Build/Products/Release/DropNet-v${{ env.VERSION }}-macOS.dmg

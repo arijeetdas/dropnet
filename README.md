@@ -7,15 +7,15 @@
 <h3 align="center">DropNet</h3>
 
 <p align="center">
-  <strong>Blazing fast, zero-trust local peer-to-peer file and text streaming wrapped in a highly responsive, glassmorphic Material 3 interface.</strong>
+  <strong>Blazing fast, zero-trust local peer-to-peer file and text streaming powered by a native Rust networking core and a responsive Material 3 Expressive interface.</strong>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Flutter-v3.50%2B-02569B?style=for-the-badge&logo=flutter&logoColor=white" alt="Flutter" />
-  <img src="https://img.shields.io/badge/Dart-v3.14%2B-0175C2?style=for-the-badge&logo=dart&logoColor=white" alt="Dart" />
-  <img src="https://img.shields.io/badge/Architecture-Clean%20Architecture-009688?style=for-the-badge" alt="Clean Architecture" />
+  <img src="https://img.shields.io/badge/Flutter-Cross%20Platform-02569B?style=for-the-badge&logo=flutter&logoColor=white" alt="Flutter" />
+  <img src="https://img.shields.io/badge/Rust-Native%20Core-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/Architecture-Decoupled%20Engine-009688?style=for-the-badge" alt="Decoupled Architecture" />
   <img src="https://img.shields.io/badge/UI/UX-Material%203%20Expressive-f39c12?style=for-the-badge" alt="Material 3" />
-  <img src="https://img.shields.io/badge/Platform-Cross%20Platform-blueviolet?style=for-the-badge" alt="Platform" />
+  <img src="https://img.shields.io/badge/Offline--First-100%25%20LAN-6366F1?style=for-the-badge" alt="Offline-First" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License" />
 </p>
 
@@ -23,241 +23,249 @@
 
 ## 📖 Project Overview
 
-**DropNet** is a high-performance cross-platform local sharing utility built to showcase production-grade application architecture and network engineering. Instead of relying on centralized cloud endpoints, DropNet establishes direct, secure socket pipes over local area networks (LANs), allowing immediate transfers at maximum wireless hardware interface speeds.
+**DropNet** is a high-performance, offline-first cross-platform local file sharing utility built for **Android, iOS/iPadOS, Windows, macOS, and Linux**. Instead of relying on cloud servers or internet access, DropNet establishes direct, encrypted peer-to-peer connections over your local Wi-Fi or Ethernet network at maximum hardware throughput.
 
 ### Key Capabilities
-*   **Encrypted Transmission:** Native point-to-point network tunnels utilizing raw TCP sockets wrapped in a secure **TLS 1.3** pipeline.
-*   **Dual-Discovery Subsystem:** Combines Multicast DNS (mDNS) with an automated high-availability UDP Datagram Broadcast socket to guarantee robust connectivity across complex local networks.
-*   **Zero-Install Web Portal:** An embedded micro-web server allowing any guest device (iOS, macOS, Linux, etc.) to securely upload and download files via a local, PIN-gated browser dashboard without installing the client application.
-*   **Dynamic UX Framework:** A sleek, animated Material 3 user interface featuring dynamic theme color seeds, responsive glassmorphism, and seamless concurrency.
+*   **Native Rust Networking Core:** All peer discovery, TLS socket management, and high-throughput file streaming run inside a native Rust engine (`dropnet_core`) loaded via Dart Native Assets FFI.
+*   **Hardware-Level Encrypted Transfers:** Point-to-point TCP streams secured with **TLS 1.3**, tuned socket buffers, pipelined disk I/O, and streaming SHA-256 verification.
+*   **Dual-Channel Peer Discovery:** Combines Multicast DNS (mDNS) with a resilient UDP presence daemon (broadcast, unicast refresh, and subnet probing) plus automatic local IP recovery and self-discovery filtering.
+*   **Zero-Install Web Portal & Temporary Link Share:** Embedded micro-web servers allowing any browser-enabled device to upload/download files via PIN-gated dashboards or temporary local share links with one-click **Download All**.
+*   **100% Offline App Promise:** The DropNet app itself never connects to the internet. On Windows, update checks and downloads are isolated in a separate standalone **Updater** utility.
+*   **Material 3 Expressive UX:** Dynamic Monet / system-accent theming, floating adaptive toast notifications, unified mobile & desktop transfer screens, and local SQLite transfer history.
 
 ---
 
 ## ⚙️ Core Architecture & Distributed System Design
 
-DropNet operates entirely within a Local Area Network, demonstrating how low-level systems programming can be seamlessly integrated into cross-platform application frameworks.
+DropNet cleanly decouples all networking, discovery, and business logic from the Flutter UI layer through a strict engine contract (`NetworkEngineContract`).
 
-### 1. Hybrid Network Discovery (mDNS & UDP Broadcasts)
-Establishing peer-to-peer relationships on local subnets requires solid discovery logic. Because local subnets have diverse firewall layouts, DropNet employs a redundant, dual-channel presence daemon:
-*   **mDNS Channel (Multicast):** On supportive runtimes, DropNet uses multicast DNS records via **Bonsoir** to announce and resolve service records over multicast address `224.0.0.251:5353`.
-*   **UDP Fallback Socket (Unicast/Broadcast):** To bypass aggressive desktop sandbox rules (like Windows firewall policies), DropNet runs a concurrent socket listener using `RawDatagramSocket` on port `45454`. It broadcasts structured, cryptographically signed JSON presence records to `255.255.255.255` alongside unicast refreshes to known peer endpoints and targeted local subnet probes when needed.
-*   **Presence Lifecycle:** Discovered peers are held in an in-memory registry. A continuous background prune daemon sweeps the table every 1.5 seconds, removing nodes that have not refreshed their heartbeat within a 12-second staleness window while shielding recently UDP-verified peers from transient mDNS drops.
+### 1. Native Rust Engine (`rust/dropnet_core`) & FFI Bridge
+High-throughput disk I/O, socket buffering, TLS handshakes, and SHA-256 hashing run natively in Rust on multi-threaded Tokio async runtimes, completely isolated from the Flutter UI thread:
+*   **Dart Native Assets FFI (`hook/build.dart`):** Automatically compiles `dropnet_core` for every target architecture (`arm64-v8a`, `armeabi-v7a`, `x86_64`, Windows `x64`, Linux `x86_64`, macOS universal, iOS/Simulator) with zero manual native setup.
+*   **Command / Event Bus:** Flutter dispatches typed JSON commands (`SendFiles`, `ApproveTransfer`, `RefreshDiscovery`, `ManualConnect`, etc.) into Rust and consumes asynchronous `EngineEvent` streams to drive reactive Riverpod state.
 
-### 2. Encrypted Transmission Pipe & Custom Binary Framing
-Once peers agree to a transfer, DropNet accepts TCP connections on port `45455` and immediately upgrades each socket into a pinned **TLS 1.3** stream (`SecureServerSocket.secure` / `SecureSocket.secure`).
-*   **Protocol v4 Streaming & v3 Fallback:** Protocol v4 streams **1MB default chunks** natively over the verified TLS 1.3 pipe with a whole-file SHA-256 integrity trailer and receiver-paced `progress_ack` flow control, keeping throughput saturated while synchronizing sender and receiver progress. For backwards compatibility with v3 peers, DropNet automatically falls back to ephemeral P-256 ECDH key agreement with AES-CBC-256 chunk framing:
-    ```
-    ┌──────────────────┬──────────────────┬─────────────────────────┬─────────────────────────┐
-    │  Tag + Frame Len │     IV (16 Bytes)│  SHA-256 Hash (32 Bytes)│ Payload (Chunk/Trailer) │
-    │  (Binary Header) │   (v3 AES-CBC)   │   (Chunk / Whole-File)  │  (TLS 1.3 or AES-CBC)   │
-    └──────────────────┴──────────────────┴─────────────────────────┴─────────────────────────┘
-    ```
-*   **Flow Control & Parallel Sessions:** Multi-file sessions fan out up to **3 concurrent file streams** after initial receiver approval, using receiver `progress_ack` windows and bounded write queues to keep disk and socket memory usage stable.
+### 2. Hybrid Network Discovery (mDNS & UDP Presence)
+*   **UDP Presence Daemon:** Runs on port `45454`, broadcasting signed presence payloads alongside unicast refreshes to known peers and automatic local interface/IP change detection (recovering seamlessly after screen lock/unlock or network switches).
+*   **mDNS Integration:** Complements UDP discovery on platforms supporting ZeroConf / Bonjour (`224.0.0.251:5353`).
+*   **Self-Discovery Rejection & Staleness Sweeping:** Filters out local device IDs, local TLS fingerprints, loopback addresses, and active local OS interface IPs so a device never discovers itself, while pruning stale peers cleanly.
 
-### 3. Asynchronous Concurrency & Thread Isolation
-Dart operates on a single-threaded **Event Loop** architecture. Performing high-throughput disk reads, SHA-256 integrity hashing, and cryptographic operations on the main loop would starve the graphics pipeline and cause UI frame drops.
-*   **Non-blocking I/O:** Sockets utilize low-level OS multiplexers (like `epoll` on Linux/Android and `kqueue` on iOS/macOS) to process events asynchronously without blocking execution.
-*   **Multi-Threaded Isolates:** Heavy CPU computations—such as RSA/X.509 certificate generation, AES-CBC-256 encryption/decryption, and SHA-256 hashing (`CryptoIsolatePool`)—are offloaded to dedicated Dart **Isolates** running on separate OS threads with independent memory heaps, communicating with the main UI thread via message passing (`SendPort`/`ReceivePort`).
+### 3. Pipelined Encrypted Transfer Engine
+Once peers agree to a transfer, DropNet establishes a pinned **TLS 1.3** stream over TCP (default port `45455`, configurable in Advanced Settings):
+*   **High-Throughput Pipeline:** Uses **4 MB TCP socket buffers**, **2 MB chunks**, a **32 MB sliding window**, and pipelined disk reads/writes (`BufWriter`) with incremental whole-file SHA-256 verification so transfers saturate Wi-Fi 6 / gigabit links without capping out in software.
+*   **Synchronized Progress & Active Timers:** Receiver-paced `progress_ack` frames keep sender and receiver progress bars synchronized, and session timers measure only active transfer duration (excluding approval wait time).
+*   **Parallel Multi-Device & Multi-File Sessions:** Supports sending files concurrently across multiple streams and devices, with automatic retries restricted strictly to network errors (never after user cancellation or rejection).
+*   **Protocol Interoperability:** Supports modern TLS 1.3 streaming with backwards-compatible fallback for older peers.
 
-### 4. Zero-Trust Security & Trust Framework
-To guarantee absolute immunity from local eavesdropping or malicious client spoofing, DropNet enforces a decentralized trust framework:
-*   **Dynamic TLS on LAN:** `LocalTlsCertificateService` maintains a persistent 2048-bit RSA transfer identity certificate (so peer trust and pairings survive restarts) alongside a separate `webServer` TLS certificate whose Subject Alternative Names (SANs) update dynamically with the active LAN IP.
-*   **Fingerprint Pinning:** During the initial discovery exchange, peers advertise the SHA-256 fingerprint of their local X.509 certificate. When a socket connection is formed, the app intercepts the TLS handshake and programmatically verifies the peer's certificate against the advertised fingerprint. Mismatched connections are terminated instantly.
-*   **Zero-Trust Pairing Codes:** Establishing trusted pairings utilizes a 6-digit interactive challenge code. Once verified, Protocol v4 streams directly over the pinned **TLS 1.3** channel with SHA-256 integrity verification, while legacy v3 peers automatically use **AES-CBC-256** with an ephemeral P-256 ECDH-derived session key.
+### 4. Zero-Trust LAN Security
+*   **Persistent Identity & Dynamic Web SANs:** `LocalTlsCertificateService` maintains a persistent 2048-bit RSA transfer identity certificate (preserving trust and pairings across restarts) alongside a dynamically updated web server certificate bound to the active LAN IP.
+*   **Certificate Fingerprint Pinning:** Peers advertise their X.509 SHA-256 fingerprint during discovery; every incoming and outgoing TLS handshake verifies the peer's certificate fingerprint before any data is exchanged.
+*   **Pairing Codes & Private Modes:** Supports 6-digit interactive pairing verification, trusted favorite devices, semi-private mode, full private network profiles, manual IP connect, and granular Quick Save postures (*High Security*, *Trusted Auto-Save*, *Open Auto-Save*).
 
-### 5. Finite State Machine (FSM) Lifecycle
-State changes follow a rigorous, mathematical state machine. Decoupled from visual render trees, it prevents race conditions (e.g., trying to write to a closed socket):
+### 5. Transfer Session State Machine
 
 ```
        ┌───────────────┐
        │     Idle      │
        └───────┬───────┘
-               │ Discovery Triggered
+               │ Transfer Requested
                ▼
        ┌───────────────┐
-       │  Connecting   │
+       │  Connecting   │  (Timer not started yet)
        └───────┬───────┘
-               │ Handshake & Fingerprint Match
+               │ TLS Fingerprint Verified & Peer Approved
                ▼
        ┌───────────────┐
-       │    Pairing    │ <──────── (Pairing Code & Secret Verification)
+       │    Pairing    │  <──── (Optional 6-Digit Challenge)
        └───────┬───────┘
-               │ Handshake Accepted
+               │ Approved
                ▼
        ┌───────────────┐
-       │    Active     │ <──────── (Chunked flow-controlled byte streams)
+       │ Transferring  │  <──── (Active timer starts; pipelined chunks + acks)
        └───────┬───────┘
-               ├─────────────────────────┐
-               ▼ (Payload OK & Verified)   ▼ (Timeout / Integrity Fail / Cancel)
-       ┌───────────────┐         ┌───────────────┐
-       │   Completed   │         │    Failed     │
-       └───────────────┘         └───────────────┘
-               │                         │
-               └───────────┬─────────────┘
-                           ▼
-               ┌───────────────────────┐
-               │ Socket GC & Cleanup   │ (Sockets closed, files closed, memory freed)
-               └───────────────────────┘
+               ├─────────────────────────────┐
+               ▼ (SHA-256 Verified)          ▼ (Cancel / Reject / Error)
+       ┌───────────────┐             ┌───────────────┐
+       │   Completed   │             │ Failed/Cancel │
+       └───────────────┘             └───────────────┘
+               │                             │
+               └──────────────┬──────────────┘
+                              ▼
+                  ┌───────────────────────┐
+                  │  Socket & File Cleanup │
+                  └───────────────────────┘
 ```
 
 ---
 
-## 🛠 Tech Stack & Decoupled Rationale
-
-DropNet’s tech stack is carefully curated to achieve optimal speed, UI response, and strict type safety:
+## 🛠 Tech Stack
 
 | Technology | Role | Rationale |
 | :--- | :--- | :--- |
-| **Flutter** | Cross-Platform UI | Enables a single, high-performance C++ engine compiled codebase rendering at 60/120fps with absolute design consistency across mobile, desktop, and web. |
-| **Dart** | Asynchronous Logic | Out-of-the-box support for Event-Driven loops, non-blocking asynchronous socket I/O, Streams, and robust Ahead-of-Time (AOT) compiler target compilation. |
-| **Riverpod** | State Management | Ensures compile-safe, unidirectional data flows and modular reactive state binding across complex peer connections, active socket streams, and configurations. |
-| **mDNS / Bonsoir** | Peer Discovery | Utilizes Zero-Configuration networking (ZeroConf) over multicast DNS (RFC 6762) to scan, resolve, and connect local devices automatically without IP entry. |
-| **TCP Sockets** | Transfer Engine | Implements raw, point-to-point raw TCP sockets (RFC 793) with chunked byte-array streaming, ensuring flow-controlled, reliable local network delivery. |
-| **Web Server (Shelf)** | Web Portal Engine | Hosts a micro HTTP server directly on the host device, enabling any browser-enabled client to download and upload files without installing the DropNet app. |
+| **Flutter & Dart** | Cross-Platform UI & App Layer | Single expressive Material 3 UI rendering at 60/120fps across Android, iOS, Windows, macOS, and Linux. |
+| **Rust (`dropnet_core`)** | Networking, Discovery & Transfer Engine | Memory-safe, multi-threaded async networking (Tokio, Rustls, SHA-256) delivering native hardware transfer speeds via Dart Native Assets FFI. |
+| **Riverpod & GoRouter** | State Management & Routing | Compile-safe reactive state binding and declarative multi-platform navigation. |
+| **SQLite (`sqflite` / `sqflite_common_ffi`)** | Local Transfer History | Persistent sent and received transfer logs across restarts on mobile and desktop. |
+| **Shelf** | Embedded Web Portal & Link Share | Lightweight local HTTP/HTTPS server enabling browser-only devices to send and receive files without installing DropNet. |
+| **Rust (`windows_tools`)** | Windows Lifecycle Suite | Standalone native Windows GUI **Setup**, **Updater**, and **Uninstaller** binaries with zero external runtime dependencies. |
 
 ---
 
-## 🤖 AI-Assisted Development & Engineering Workflow
+## 🌟 UX & Platform Features
 
-DropNet was developed using a modern, synergistic engineering workflow. By utilizing AI pair-programmers to accelerate boilerplate scaffolding, dynamic UI transitions, and routine package layouts, full human attention was dedicated to the critical design bottlenecks: high-performance socket streaming, cryptographic X.509 handshake pipelines, state machine invariants, and native platform bindings. This hybrid human-AI partnership showcases how modern tools can dramatically accelerate the time-to-market of sophisticated, robust software architecture.
-
----
-
-## 🌟 Premium UX & System Features
-
-*   **Fluid Sonar Pulse Radar:** A custom-painted concentric scanning sonar visualizer accompanied by rotating vector lines simulating active LAN scanning. Features a dynamic green pulsing badge indicating "Ready to Receive".
-*   **Device Identity Panel:** A gorgeous glassmorphic card displaying the active platform OS (Android, iOS, Windows, etc.), custom numeric tag, device name, **Device Manufacturer** details, and the active **Local IP Address** for easy LAN diagnostic checks.
-*   **Zero-Trust Pairing System:** Offers pairing-code connection verification to establish cryptographic fingerprints between devices, ensuring absolute immunity to local man-in-the-middle attacks.
-*   **Floating Transfer Queue Card:** A prominent, glowing, color-shifting banner that slides into view at the top of the Receive screen when files are waiting in the queue, providing tactile feedback.
-*   **shelf-Powered Web Share Portal:** Run a micro-web server from your device, display a custom QR code, and allow friends to securely download or upload files through any browser.
-*   **Granular Quick Save Modes:** Toggle between three security postures: *High Security* (manual approval for all transfers), *Trusted Auto-Save* (auto-save for favorited devices), or *Open Auto-Save* (auto-save for everyone) accompanied by interactive security explanation panels.
-*   **CPU ABI & Compilation Target Diagnostics (Android):** Inspects the native APK container at runtime, analyzing whether the installed executable is running as an ABI-specific split target (e.g. `arm-v8a`, `arm-v7a`) or a unified `universal` binary.
+*   **Fluid Sonar Pulse Radar:** Custom concentric LAN radar visualizer with active readiness indicators and platform-aware device icons (Android, iOS, Windows, macOS, Linux, ChromeOS).
+*   **Device Identity Panel:** Glassmorphic identity card displaying OS platform, numeric tag, customizable device name, manufacturer details, and active local IP address with offline-network warnings.
+*   **Unified Incoming Request & Transfer Progress UI:** Shared Material 3 Expressive views across mobile and desktop for app-to-app, web-to-app, and parallel transfer sessions.
+*   **Direct History Opening:** Local SQLite-backed Sent & Received history where tapping an entry opens the actual file directly (via native `FileProvider` on Android without requiring media permissions, and system handlers on desktop) with a toast notification if the file was moved or deleted.
+*   **Floating Monet-Adaptive Toasts:** Global floating toast system (`DropNetToast`) that automatically adapts to the app's dynamic Monet / theme color scheme.
+*   **Web Portal & Temporary Share Links:** QR-code local web dashboard and temporary file-sharing portal featuring one-click **Download All** and instant host-disconnect notices.
+*   **Android Enhancements:** Built-in Kotlin + Gradle build pipeline, APK Receive Preview, runtime dynamic app icon switching, app shortcuts, CPU ABI diagnostics, and separate debug package identity (`DropNet Beta` / `com.dropnet.beta`) for side-by-side testing with release builds.
+*   **Multi-Distro Linux Packaging:** Native `.deb`, `.AppImage`, `.rpm`, `.pkg.tar.zst`, and `.flatpak` packages with validated FreeDesktop `.desktop` entry, resized hicolor icons (`64`–`512px`), and AppStream metainfo.
+*   **Windows Setup, Offline-Preserving Updater & Clean Uninstaller:**
+    *   **DropNet Setup (`DropNet-Setup.exe`)**: Standalone web installer with custom install path, Start Menu & Desktop shortcuts, Windows Apps & Features registration, and smart already-installed / update-available detection.
+    *   **Updater (`Updater.exe`)**: Separate process with the DropNet icon that handles update checks, SHA-256-verified downloads, in-place updates, and conditional relaunch—keeping `dropnet.exe` strictly offline.
+    *   **Uninstaller (`Uninstaller.exe`)**: Cleanly removes application files, preferences, welcome state, device identity, transfer history, shortcuts, and registry entries while preserving received files in Downloads.
 
 ---
 
 ## 📂 Project Architecture
 
-The codebase follows Clean Architecture principles, ensuring strict separation of concerns, high modularity, and modular testability:
-
 ```
-lib/
-├── core/
-│   ├── encryption/      # AES-256 chunk encryption fallback, ECDH key-wrapping
-│   ├── networking/      # TLS Socket Services, Web Shelf Servers, Discovery Engines, Crypto Isolates
-│   ├── platform/        # Native MethodChannels, MediaStore APIs, SAF filesystems, Share Intent
-│   ├── security/        # 2048-bit RSA self-signed TLS generation, certificate validation
-│   ├── state/           # AppState structures and Riverpod state controllers
-│   ├── storage/         # Persistent SQLite transfer history database (sqflite / sqflite_common_ffi)
-│   └── utils/           # Platform normalizers, dialog generators, cache cleanup, theme seeding
-├── features/
-│   ├── analytics/       # Storage analytics and historical transfer speeds
-│   ├── history/         # SQLite-backed sent & received transfer history views
-│   ├── home/            # Core shell containing navigation scaffolding
-│   ├── onboarding/      # Welcome flow and OS runtime permission handshakes
-│   ├── receive/         # Animated sonar, local IP displays, shared incoming request screens
-│   ├── send/            # Discovered devices radar, multi-file payload buffers
-│   ├── settings/        # Dynamic colors, quick save modes, CPU ABI footer
-│   ├── transfers/       # Unified sending, receiving, and parallel session progress screens
-│   └── web_mode/        # Shelf micro-server console & QR dialogs
-├── models/              # Immutable data models representing peers, transfers, and system logs
-└── widgets/             # High-fidelity shared widgets (Expressive dialogs, progress bars)
+dropnet/
+├── hook/
+│   └── build.dart           # Dart Native Assets hook compiling rust/dropnet_core
+├── rust/                    # Native Rust networking, discovery, TLS & transfer core
+│   └── src/                 # FFI bridge, discovery daemon, TCP/TLS transfer engine, models
+├── windows_tools/           # Native Windows GUI lifecycle suite (Rust)
+│   ├── common/              # Shared manifest, SHA-256, registry, shortcuts, process & UI helpers
+│   ├── installer/           # DropNet-Setup.exe (standalone web installer)
+│   ├── updater/             # Updater.exe (dedicated online updater)
+│   └── uninstaller/         # Uninstaller.exe (clean uninstaller)
+├── linux/
+│   └── packaging/           # FreeDesktop .desktop entry & AppStream .metainfo.xml
+├── tools/
+│   └── build_linux_release.sh # Builds & validates .deb, .AppImage, .rpm, .pkg.tar.zst, .flatpak
+└── lib/
+    ├── core/
+    │   ├── engine/          # Decoupled engine contract & coordinators (transfer, peer trust, config)
+    │   ├── rust/            # FFI bindings and RustNetworkEngine implementation
+    │   ├── networking/      # Web portal, temporary link share, private profiles, fallback services
+    │   ├── platform/        # Android MediaStore/SAF/APK inspector, share intent, shortcuts
+    │   ├── security/        # Self-signed RSA/X.509 certificate & SAN management
+    │   ├── state/           # Riverpod AppState and AppController
+    │   ├── storage/         # Local SQLite history database (sqflite / sqflite_common_ffi)
+    │   └── utils/           # Cache cleanup, dialogs, file utils, update links
+    ├── features/
+    │   ├── analytics/       # Transfer analytics and speed metrics
+    │   ├── history/         # SQLite-backed sent & received history
+    │   ├── home/            # Adaptive navigation shell
+    │   ├── onboarding/      # Welcome screen and runtime permissions flow
+    │   ├── receive/         # Sonar radar, local IP display, unified incoming request views
+    │   ├── send/            # Nearby devices list and multi-file sending
+    │   ├── settings/        # Theme/Monet settings, Quick Save modes, advanced network options
+    │   ├── transfers/       # Unified sending, receiving, and parallel session progress UI
+    │   └── web_mode/        # Embedded web portal & temporary link share console
+    ├── models/              # Immutable domain models (devices, transfers, trusted peers, profiles)
+    └── widgets/             # Shared Material 3 Expressive components & DropNetToast
 ```
 
-### 🔍 Key Implementation Files:
-*   [tcp_transfer_service.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/tcp_transfer_service.dart) - Handles all TLS sockets, Protocol v4 streaming, parallel sessions, and v3 fallback framing.
-*   [transfer_crypto_isolate.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/transfer_crypto_isolate.dart) - Persistent background isolate pool offloading chunk encryption, decryption, and hashing.
-*   [discovery_service.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/discovery_service.dart) - Manages UDP presence broadcasts/unicast refreshes and mDNS Bonsoir records.
-*   [local_tls_certificate_service.dart](file:///d:/flutter_projects/dropnet/lib/core/security/local_tls_certificate_service.dart) - Generates self-signed certificates with dynamic Subject Alternative Names (SANs).
-*   [web_server_service.dart](file:///d:/flutter_projects/dropnet/lib/core/networking/web_server_service.dart) - Houses the embedded web share server and PIN/cookie authorization.
-*   [history_database_service.dart](file:///d:/flutter_projects/dropnet/lib/core/storage/history_database_service.dart) - Persists sent and received transfer logs locally via SQLite.
-*   [app_state.dart](file:///d:/flutter_projects/dropnet/lib/core/state/app_state.dart) - Unified Riverpod notifier orchestrating the core lifecycle.
-*   [settings_screen.dart](file:///d:/flutter_projects/dropnet/lib/features/settings/settings_screen.dart) - Features settings, Quick Save modes, and native CPU ABI details.
-*   [receive_screen.dart](file:///d:/flutter_projects/dropnet/lib/features/receive/receive_screen.dart) - Contains the redesigned sonar pulse, manufacturer details, and local IP diagnostics.
-*   [MainActivity.kt](file:///d:/flutter_projects/dropnet/android/app/src/main/kotlin/com/dropnet/MainActivity.kt) - Houses native Kotlin MethodChannels for Android storage, MediaStore, SAF, Share Intent, and APK inspection.
+### 🔍 Key Implementation Files
+*   [rust/src/engine.rs](rust/src/engine.rs) — Core Rust command dispatcher and event loop.
+*   [rust/src/transfer.rs](rust/src/transfer.rs) — Pipelined TLS 1.3 file transfer engine with sliding window and streaming SHA-256.
+*   [rust/src/discovery.rs](rust/src/discovery.rs) — UDP presence daemon, IP-change recovery, and self-discovery filtering.
+*   [lib/core/rust/rust_network_engine.dart](lib/core/rust/rust_network_engine.dart) — Dart-to-Rust FFI engine adapter.
+*   [lib/core/engine/network_engine_contract.dart](lib/core/engine/network_engine_contract.dart) — Decoupled networking contract isolating UI from transport internals.
+*   [lib/core/security/local_tls_certificate_service.dart](lib/core/security/local_tls_certificate_service.dart) — Self-signed identity & dynamic LAN SAN certificate generation.
+*   [lib/core/networking/web_server_service.dart](lib/core/networking/web_server_service.dart) — Embedded browser web portal and PIN/session security.
+*   [lib/core/storage/history_database_service.dart](lib/core/storage/history_database_service.dart) — Local SQLite sent/received transfer history storage.
+*   [lib/core/state/app_state.dart](lib/core/state/app_state.dart) — Unified Riverpod state controller.
+*   [android/app/src/main/kotlin/com/dropnet/MainActivity.kt](android/app/src/main/kotlin/com/dropnet/MainActivity.kt) — Native Kotlin channels for `FileProvider`, MediaStore, SAF, Share Intent, and APK inspection.
 
 ---
 
 ## 📦 Getting Started & Build Instructions
 
 ### Prerequisites
-- [Flutter SDK](https://docs.flutter.dev/get-started/install) (v3.50+ recommended)
-- [Dart SDK](https://dart.dev/get-started)
+- [Flutter SDK](https://docs.flutter.dev/get-started/install) (stable channel)
+- [Rust Toolchain (`rustup`)](https://rustup.rs/) with targets for the platforms you plan to build
 - Git
+- Platform build tools (Android SDK/NDK for Android, Visual Studio C++ Build Tools for Windows, Xcode for macOS/iOS, GTK3/CMake/Ninja for Linux)
 
-### 1. Clone the Repository
+### 1. Clone & Fetch Dependencies
 ```bash
 git clone https://github.com/arijeetdas/dropnet.git
 cd dropnet
-```
-
-### 2. Fetch Dependencies
-```bash
 flutter pub get
 ```
 
-### 3. Run Static Code Quality Check
+### 2. Run Tests & Static Analysis
 ```bash
-flutter analyze
+# Run Rust core tests
+cargo test --manifest-path rust/Cargo.toml
+
+# Run Windows lifecycle suite tests (on Windows)
+cargo test --manifest-path windows_tools/Cargo.toml
+
+# Run Dart static analysis and Flutter tests
+flutter analyze --no-fatal-infos
+flutter test
 ```
 
-### 4. Run the Application
+### 3. Run Locally
 ```bash
-# Run in debug mode on your connected device
 flutter run
 ```
 
-### 5. Build for Android
+### 4. Platform Release Builds
 ```bash
-# Build a universal release APK containing all ABIs
+# Android (Universal & Split-per-ABI APKs)
 flutter build apk --release
-
-# Build split APKS (separated by arm64-v8a, armeabi-v7a, x86_64)
 flutter build apk --split-per-abi --release
+
+# Windows (App + Setup/Updater/Uninstaller)
+cargo build --release --manifest-path windows_tools/Cargo.toml
+flutter build windows --release
+
+# Linux (.deb, .AppImage, .rpm, .pkg.tar.zst, .flatpak)
+bash tools/build_linux_release.sh
+
+# macOS / iOS
+flutter build macos --release
+flutter build ios --release --no-codesign
 ```
 
 ---
 
 ## 🤝 How to Contribute & Raise Issues
 
-Contributions make the open-source community an amazing place to learn, inspire, and create. Any contributions you make are **greatly appreciated**.
+Contributions, bug reports, and testing feedback help improve DropNet across all platforms and shape upcoming updates.
 
 ### Reporting a Bug or Suggesting a Feature
 1. Navigate to the **Issues** tab of the repository.
-2. Click **New Issue**.
-3. Use a clear, descriptive title and provide detailed reproduction steps (for bugs) or clear system diagrams (for features).
-4. Label the issue appropriately (e.g. `bug`, `enhancement`).
+2. Click **New Issue** and choose a clear, descriptive title.
+3. Include reproduction steps (for bugs) or a brief design summary (for feature requests).
 
 ### Submission Workflow
-1. **Fork** the Project.
-2. Create your Feature Branch:
-   ```bash
-   git checkout -b feature/AmazingFeature
-   ```
-3. Commit your changes:
-   ```bash
-   git commit -m "feat: Add some AmazingFeature"
-   ```
-4. Push to the Branch:
-   ```bash
-   git push origin feature/AmazingFeature
-   ```
-5. Open a **Pull Request** targeting the main branch. Ensure all code passes `flutter analyze` with no lints or warnings.
+1. **Fork** the repository.
+2. Create a feature branch (`git checkout -b feature/your-feature`).
+3. Commit your changes (`git commit -m "feat: describe your change"`).
+4. Push your branch (`git push origin feature/your-feature`).
+5. Open a **Pull Request** targeting `main`, ensuring `cargo test`, `flutter analyze`, and `flutter test` pass.
 
 ---
 
 ## 🛡 License
 
-Distributed under the **MIT License**. See `LICENSE` for more information.
+Distributed under the **MIT License**. See [LICENSE](LICENSE) for more information.
 
 ---
 
 ## 👤 Developer & Contact
 
 **Arijeet Das**  
-*Computer Science & Engineering Undergrad*  
+*Computer Science & Engineering Undergrad*
 
 *   **GitHub:** [@arijeetdas](https://github.arijeet.in/)
 *   **LinkedIn:** [Arijeet Das](https://linkedin.arijeet.in/)
-*   **DropNet on Vibe Store:** [DropNet](https://dropnet.arijeet.in)
+*   **DropNet Website:** [DropNet](https://dropnet.arijeet.in)
 *   **Portfolio Website:** [Arijeet Das](https://arijeetdas.in)
 *   **Email:** contact@arijeet.in | arijeetdas900@gmail.com
