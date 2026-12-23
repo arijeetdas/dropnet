@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DropNet
+GenericName=Local File Sharing
+Comment=Fast, private, and encrypted file sharing over your local network without internet
+Keywords=file;share;transfer;lan;wifi;local;network;send;receive;offline;airdrop;
+Exec=dropnet %U
+Icon=com.dropnet.DropNet
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupNotify=true
+StartupWMClass=com.dropnet.DropNet
+X-GNOME-UsesNotifications=true
