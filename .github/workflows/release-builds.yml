@@ -342,3 +342,68 @@ jobs:
           archive: false
           if-no-files-found: error
           path: build/macos/Build/Products/Release/DropNet-v${{ env.VERSION }}-macOS.dmg
+
+  build-windows:
+    needs: [version, verify]
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust (Windows target)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Build Windows Release
+        run: flutter build windows --release --obfuscate --split-debug-info=build/windows/symbols
+
+      - name: Create Windows Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = 'build/windows/x64/runner/Release'
+          if (-not (Test-Path "$releaseDir/dropnet.exe")) {
+            throw "Missing built executable: $releaseDir/dropnet.exe"
+          }
+
+          $stageRoot = 'dist/windows/stage'
+          $appDir = "$stageRoot/DropNet"
+          $zipPath = "dist/windows/DropNet-v$($env:VERSION)-Windows-x64.zip"
+
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+
+          New-Item -ItemType Directory -Path $appDir -Force | Out-Null
+          Copy-Item -Path "$releaseDir/*" -Destination $appDir -Recurse -Force
+
+          Compress-Archive `
+            -Path $appDir `
+            -DestinationPath $zipPath `
+            -CompressionLevel Optimal `
+            -Force
+
+          if (-not (Test-Path $zipPath)) {
+            throw "Failed to create Windows ZIP: $zipPath"
+          }
+          Write-Host "Created $zipPath ($((Get-Item $zipPath).Length) bytes)"
+
+      - name: Upload Windows ZIP Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          if-no-files-found: error
+          path: dist/windows/DropNet-v${{ env.VERSION }}-Windows-x64.zip
