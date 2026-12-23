@@ -255,6 +255,7 @@ EOF
 install -m 0644 "$RENDERED_DESKTOP" "$APPDIR/${APP_ID}.desktop"
 install -m 0644 "$RENDERED_DESKTOP" "$APPDIR/usr/share/applications/${APP_ID}.desktop"
 install -m 0644 "$RENDERED_METAINFO" "$APPDIR/usr/share/metainfo/${APP_ID}.metainfo.xml"
+install -m 0644 "$RENDERED_METAINFO" "$APPDIR/usr/share/metainfo/${APP_ID}.appdata.xml"
 install -m 0644 "$LICENSE_SOURCE" "$APPDIR/usr/share/licenses/${BINARY_NAME}/LICENSE"
 install -m 0644 "${ICONS_STAGE}/256x256.png" "$APPDIR/${APP_ID}.png"
 install -m 0644 "${ICONS_STAGE}/256x256.png" "$APPDIR/.DirIcon"
@@ -454,12 +455,16 @@ rm -f "$arch_contents"
 # ---------------------------------------------------------------------------
 echo "==> Building Flatpak bundle (${FLATPAK_NAME})"
 rm -rf "$FLATPAK_BUILD_DIR" "$FLATPAK_REPO_DIR"
-flatpak build-init \
-  "$FLATPAK_BUILD_DIR" \
-  "$APP_ID" \
-  org.gnome.Sdk \
-  org.gnome.Platform \
-  "$FLATPAK_RUNTIME_BRANCH"
+# Write the Flatpak build directory skeleton directly instead of calling
+# `flatpak build-init`, which requires the multi-GB org.gnome.Sdk to be
+# pre-installed on the runner even though we are packaging a pre-built bundle.
+install -d "$FLATPAK_BUILD_DIR/files"
+cat >"$FLATPAK_BUILD_DIR/metadata" <<EOF
+[Application]
+name=${APP_ID}
+runtime=org.gnome.Platform/x86_64/${FLATPAK_RUNTIME_BRANCH}
+sdk=org.gnome.Sdk/x86_64/${FLATPAK_RUNTIME_BRANCH}
+EOF
 
 install -d "$FLATPAK_BUILD_DIR/files/bin"
 install -d "$FLATPAK_BUILD_DIR/files/share/${BINARY_NAME}"
