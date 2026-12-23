@@ -100,6 +100,7 @@ static void my_application_activate(GApplication* application) {
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
+  gboolean icon_loaded = FALSE;
   g_autofree gchar* executable_path = g_file_read_link("/proc/self/exe", nullptr);
   if (executable_path != nullptr) {
     g_autofree gchar* executable_dir = g_path_get_dirname(executable_path);
@@ -107,10 +108,16 @@ static void my_application_activate(GApplication* application) {
         g_build_filename(executable_dir, "data", "flutter_assets", "assets",
                          "icon", "app_icon.png", nullptr);
     if (g_file_test(icon_path, G_FILE_TEST_EXISTS)) {
-      gtk_window_set_icon_from_file(window, icon_path, nullptr);
+      gtk_window_set_default_icon_from_file(icon_path, nullptr);
+      icon_loaded = gtk_window_set_icon_from_file(window, icon_path, nullptr);
     }
   }
-  gtk_window_set_icon_name(window, APPLICATION_ID);
+  // Only fall back to icon-theme lookup if the bundled PNG could not be loaded.
+  // Calling gtk_window_set_icon_name() unconditionally clears the pixbuf loaded
+  // above and causes un-integrated AppImages to display a generic gear icon.
+  if (!icon_loaded) {
+    gtk_window_set_icon_name(window, APPLICATION_ID);
+  }
   gtk_window_set_title(window, "DropNet");
 
   // Use a header bar when running in GNOME as this is the common style used

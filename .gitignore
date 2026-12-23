@@ -52,7 +52,18 @@ app.*.map.json
 /AppDir/
 /deb_pkg/
 /deb_build/
+/dist/
+/rpm_build/
+/arch_pkg/
+/flatpak_build/
+/flatpak_repo/
 /dropnet_*/
 /tools/wsl_build.sh
 /*.AppImage
 /*.deb
+/*.rpm
+/*.pkg.tar.zst
+/*.flatpak
+
+# Rust build artifacts
+rust/target/

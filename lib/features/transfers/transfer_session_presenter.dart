@@ -108,6 +108,15 @@ class TransferSessionViewData {
   bool get isParallel => mode == TransferSessionMode.parallelSending;
 
   String get modeBadge {
+    if (allDone && !isCanceled && !hasErrors) {
+      return switch (mode) {
+        TransferSessionMode.sending => 'Sent',
+        TransferSessionMode.receiving => 'Received',
+        TransferSessionMode.parallelSending =>
+          'Sent (${deviceGroups.length} devices)',
+        TransferSessionMode.mixed => 'Completed',
+      };
+    }
     return switch (mode) {
       TransferSessionMode.sending => 'Sending',
       TransferSessionMode.receiving => 'Receiving',
@@ -354,14 +363,36 @@ class TransferSessionPresenter {
       }
     }
 
-    var earliestStart = items.first.startedAt;
-    for (final item in items.skip(1)) {
-      if (item.startedAt.isBefore(earliestStart)) {
-        earliestStart = item.startedAt;
+    // Measure elapsed time strictly from the actual transfer start (after
+    // receiver approval), never from the initial `connecting` request wait,
+    // and freeze deterministically when all items reach a terminal state.
+    DateTime? earliestTransferStart;
+    DateTime? latestCompletedAt;
+    for (final item in items) {
+      final actualStart = item.transferStartedAt ??
+          ((item.status != TransferStatus.connecting &&
+                  item.status != TransferStatus.pending)
+              ? item.startedAt
+              : null);
+      if (actualStart != null &&
+          (earliestTransferStart == null ||
+              actualStart.isBefore(earliestTransferStart))) {
+        earliestTransferStart = actualStart;
+      }
+      final doneAt = item.completedAt;
+      if (doneAt != null &&
+          (latestCompletedAt == null || doneAt.isAfter(latestCompletedAt))) {
+        latestCompletedAt = doneAt;
       }
     }
-    final rawElapsed = currentTime.difference(earliestStart);
-    final elapsed = rawElapsed.isNegative ? Duration.zero : rawElapsed;
+    final Duration elapsed;
+    if (earliestTransferStart == null) {
+      elapsed = Duration.zero;
+    } else {
+      final endTime = allDone ? (latestCompletedAt ?? currentTime) : currentTime;
+      final rawElapsed = endTime.difference(earliestTransferStart);
+      elapsed = rawElapsed.isNegative ? Duration.zero : rawElapsed;
+    }
 
     return TransferSessionViewData(
       mode: mode,

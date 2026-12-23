@@ -2,6 +2,10 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
+
+import '../../widgets/app_header_back_button.dart';
+import '../../widgets/dropnet_toast.dart';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:open_filex/open_filex.dart';
@@ -17,10 +21,7 @@ import '../../core/utils/transfer_visuals.dart';
 import '../../models/transfer_model.dart';
 
 class ReceivedFileScreen extends ConsumerStatefulWidget {
-  const ReceivedFileScreen({
-    super.key,
-    required this.transfer,
-  });
+  const ReceivedFileScreen({super.key, required this.transfer});
 
   final TransferModel transfer;
 
@@ -93,9 +94,7 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
     final confirmed = await showDropNetDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(32),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(32)),
         backgroundColor: colorScheme.surface,
         elevation: 6,
         titlePadding: const EdgeInsets.fromLTRB(24, 28, 24, 16),
@@ -299,7 +298,10 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
 
         if (data == null) {
           // Fallback to generic if parsing fails.
-          return _GenericPreview(fileName: widget.transfer.fileName, accent: accent);
+          return _GenericPreview(
+            fileName: widget.transfer.fileName,
+            accent: accent,
+          );
         }
 
         final name = (data['name'] as String? ?? '').trim();
@@ -427,17 +429,25 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
-                    onPressed: _importingProfile ? null : () => _importProfile(localPath),
+                    onPressed: _importingProfile
+                        ? null
+                        : () => _importProfile(localPath),
                     icon: _importingProfile
                         ? const SizedBox(
                             width: 18,
                             height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
                           )
                         : const Icon(Icons.download_rounded),
                     label: Text(
                       _importingProfile ? 'Importing…' : 'Import Profile',
-                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 15,
+                      ),
                     ),
                     style: FilledButton.styleFrom(
                       backgroundColor: accent,
@@ -503,7 +513,9 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
         context: context,
         builder: (context) => StatefulBuilder(
           builder: (context, setLocalState) => AlertDialog(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(32)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(32),
+            ),
             backgroundColor: colorScheme.surface,
             elevation: 6,
             titlePadding: const EdgeInsets.fromLTRB(24, 28, 24, 16),
@@ -557,7 +569,9 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(24),
                       side: BorderSide(
-                        color: colorScheme.outlineVariant.withValues(alpha: 0.25),
+                        color: colorScheme.outlineVariant.withValues(
+                          alpha: 0.25,
+                        ),
                       ),
                     ),
                     child: Padding(
@@ -567,7 +581,11 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                         children: [
                           Row(
                             children: [
-                              Icon(Icons.label_rounded, size: 18, color: colorScheme.primary),
+                              Icon(
+                                Icons.label_rounded,
+                                size: 18,
+                                color: colorScheme.primary,
+                              ),
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
@@ -594,7 +612,11 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                           const Divider(height: 24, thickness: 0.5),
                           Row(
                             children: [
-                              Icon(Icons.network_ping_rounded, size: 18, color: colorScheme.secondary),
+                              Icon(
+                                Icons.network_ping_rounded,
+                                size: 18,
+                                color: colorScheme.secondary,
+                              ),
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
@@ -607,7 +629,11 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                           const SizedBox(height: 8),
                           Row(
                             children: [
-                              Icon(Icons.electrical_services_rounded, size: 18, color: colorScheme.secondary),
+                              Icon(
+                                Icons.electrical_services_rounded,
+                                size: 18,
+                                color: colorScheme.secondary,
+                              ),
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
@@ -621,7 +647,11 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                             const SizedBox(height: 8),
                             Row(
                               children: [
-                                Icon(Icons.language_rounded, size: 18, color: colorScheme.secondary),
+                                Icon(
+                                  Icons.language_rounded,
+                                  size: 18,
+                                  color: colorScheme.secondary,
+                                ),
                                 const SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
@@ -663,7 +693,10 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                         ),
                         padding: const EdgeInsets.symmetric(vertical: 16),
                       ),
-                      child: const Text('Cancel', style: TextStyle(fontWeight: FontWeight.bold)),
+                      child: const Text(
+                        'Cancel',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -676,7 +709,10 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                         ),
                         padding: const EdgeInsets.symmetric(vertical: 16),
                       ),
-                      child: const Text('Import', style: TextStyle(fontWeight: FontWeight.bold)),
+                      child: const Text(
+                        'Import',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
                     ),
                   ),
                 ],
@@ -689,13 +725,17 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
       if (shouldImport != true || !mounted) return;
 
       // Check duplicate
-      final duplicate = ref.read(appControllerProvider.notifier).checkDuplicateProfile(data);
+      final duplicate = ref
+          .read(appControllerProvider.notifier)
+          .checkDuplicateProfile(data);
       if (duplicate != null) {
         if (!mounted) return;
         final conflictChoice = await showDropNetDialog<String>(
           context: context,
           builder: (context) => AlertDialog(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(32)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(32),
+            ),
             backgroundColor: colorScheme.surface,
             elevation: 6,
             titlePadding: const EdgeInsets.fromLTRB(24, 28, 24, 16),
@@ -776,7 +816,10 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                             ),
                             padding: const EdgeInsets.symmetric(vertical: 16),
                           ),
-                          child: const Text('Import As Copy', style: TextStyle(fontWeight: FontWeight.bold)),
+                          child: const Text(
+                            'Import As Copy',
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
                         ),
                       ),
                       const SizedBox(width: 12),
@@ -789,7 +832,10 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                             ),
                             padding: const EdgeInsets.symmetric(vertical: 16),
                           ),
-                          child: const Text('Replace Existing', style: TextStyle(fontWeight: FontWeight.bold)),
+                          child: const Text(
+                            'Replace Existing',
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
                         ),
                       ),
                     ],
@@ -803,7 +849,10 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                       ),
                       padding: const EdgeInsets.symmetric(vertical: 16),
                     ),
-                    child: const Text('Cancel', style: TextStyle(fontWeight: FontWeight.bold)),
+                    child: const Text(
+                      'Cancel',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
                   ),
                 ],
               ),
@@ -811,36 +860,45 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
           ),
         );
 
-        if (conflictChoice == null || conflictChoice == 'cancel' || !mounted) return;
+        if (conflictChoice == null || conflictChoice == 'cancel' || !mounted)
+          return;
 
-        final importRes = await ref.read(appControllerProvider.notifier).importProfileWithDetails(
-          profileData: data,
-          mode: conflictChoice,
-          replaceProfileId: duplicate.id,
-          activate: activateImmediately,
-        );
+        final importRes = await ref
+            .read(appControllerProvider.notifier)
+            .importProfileWithDetails(
+              profileData: data,
+              mode: conflictChoice,
+              replaceProfileId: duplicate.id,
+              activate: activateImmediately,
+            );
 
         if (!mounted) return;
         if (importRes.error != null) {
           _showMessage(importRes.error!);
         } else {
-          _showMessage("Profile '${importRes.profile?.name}' imported successfully.");
+          _showMessage(
+            "Profile '${importRes.profile?.name}' imported successfully.",
+          );
           Navigator.of(context).pop();
           context.push('/settings/private-networks');
         }
       } else {
         // Normal import
-        final importRes = await ref.read(appControllerProvider.notifier).importProfileWithDetails(
-          profileData: data,
-          mode: 'normal',
-          activate: activateImmediately,
-        );
+        final importRes = await ref
+            .read(appControllerProvider.notifier)
+            .importProfileWithDetails(
+              profileData: data,
+              mode: 'normal',
+              activate: activateImmediately,
+            );
 
         if (!mounted) return;
         if (importRes.error != null) {
           _showMessage(importRes.error!);
         } else {
-          _showMessage("Profile '${importRes.profile?.name}' imported successfully.");
+          _showMessage(
+            "Profile '${importRes.profile?.name}' imported successfully.",
+          );
           Navigator.of(context).pop();
           context.push('/settings/private-networks');
         }
@@ -853,7 +911,7 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
   }
 
   void _showMessage(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    DropNetToast.info(context, message);
   }
 
   @override
@@ -864,18 +922,11 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
     final accent = TransferVisuals.accentColor(context, transfer.fileName);
     final kindLabel = TransferVisuals.kindLabel(transfer.fileName);
 
-
     return Scaffold(
       backgroundColor: colorScheme.surface,
       appBar: AppBar(
         title: const Text('Received File'),
-        leading: Padding(
-          padding: const EdgeInsets.all(8.0),
-          child: IconButton.filledTonal(
-            icon: const Icon(Icons.arrow_back_rounded),
-            onPressed: () => Navigator.of(context).maybePop(),
-          ),
-        ),
+        leading: const AppHeaderBackButton(),
       ),
       body: SafeArea(
         child: Center(
@@ -893,7 +944,9 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                       gradient: LinearGradient(
                         colors: [
                           accent.withValues(alpha: 0.18),
-                          colorScheme.surfaceContainerHighest.withValues(alpha: 0.72),
+                          colorScheme.surfaceContainerHighest.withValues(
+                            alpha: 0.72,
+                          ),
                         ],
                         begin: Alignment.topLeft,
                         end: Alignment.bottomRight,
@@ -903,7 +956,10 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
                           decoration: BoxDecoration(
                             color: colorScheme.surface.withValues(alpha: 0.72),
                             borderRadius: BorderRadius.circular(999),
@@ -929,11 +985,15 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                             ),
                             _MetaChip(
                               icon: Icons.data_object_rounded,
-                              label: FileUtils.formatBytes(transfer.size.toDouble()),
+                              label: FileUtils.formatBytes(
+                                transfer.size.toDouble(),
+                              ),
                             ),
                             _MetaChip(
                               icon: Icons.check_circle_rounded,
-                              label: transfer.verified ? 'Integrity verified' : 'Saved to device',
+                              label: transfer.verified
+                                  ? 'Integrity verified'
+                                  : 'Saved to device',
                             ),
                           ],
                         ),
@@ -947,7 +1007,9 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                         color: colorScheme.surfaceContainerLow,
                         borderRadius: BorderRadius.circular(28),
                         border: Border.all(
-                          color: colorScheme.outlineVariant.withValues(alpha: 0.65),
+                          color: colorScheme.outlineVariant.withValues(
+                            alpha: 0.65,
+                          ),
                         ),
                       ),
                       padding: const EdgeInsets.all(20),
@@ -968,7 +1030,9 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                     alignment: WrapAlignment.end,
                     children: [
                       OutlinedButton.icon(
-                        onPressed: _working ? null : () => Navigator.of(context).pop(),
+                        onPressed: _working
+                            ? null
+                            : () => Navigator.of(context).pop(),
                         icon: const Icon(Icons.close_rounded),
                         label: const Text('Close'),
                       ),
@@ -977,9 +1041,12 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
                         icon: const Icon(Icons.delete_outline_rounded),
                         label: const Text('Delete'),
                       ),
-                      if (TransferVisuals.kindForName(transfer.fileName) == TransferFileKind.config)
+                      if (TransferVisuals.kindForName(transfer.fileName) ==
+                          TransferFileKind.config)
                         FilledButton.icon(
-                          onPressed: _importingProfile ? null : () => _importProfile(_localPath),
+                          onPressed: _importingProfile
+                              ? null
+                              : () => _importProfile(_localPath),
                           icon: const Icon(Icons.download_rounded),
                           label: const Text('Import'),
                         )
@@ -1002,10 +1069,7 @@ class _ReceivedFileScreenState extends ConsumerState<ReceivedFileScreen> {
 }
 
 class _MetaChip extends StatelessWidget {
-  const _MetaChip({
-    required this.icon,
-    required this.label,
-  });
+  const _MetaChip({required this.icon, required this.label});
 
   final IconData icon;
   final String label;
@@ -1021,21 +1085,14 @@ class _MetaChip extends StatelessWidget {
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 18),
-          const SizedBox(width: 8),
-          Text(label),
-        ],
+        children: [Icon(icon, size: 18), const SizedBox(width: 8), Text(label)],
       ),
     );
   }
 }
 
 class _GenericPreview extends StatelessWidget {
-  const _GenericPreview({
-    required this.fileName,
-    required this.accent,
-  });
+  const _GenericPreview({required this.fileName, required this.accent});
 
   final String fileName;
   final Color accent;
@@ -1124,7 +1181,10 @@ class _GenericPreview extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
                   decoration: BoxDecoration(
                     color: colorScheme.surface.withValues(alpha: 0.6),
                     borderRadius: BorderRadius.circular(16),
@@ -1135,7 +1195,11 @@ class _GenericPreview extends StatelessWidget {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.launch_rounded, size: 14, color: colorScheme.onSurfaceVariant),
+                      Icon(
+                        Icons.launch_rounded,
+                        size: 14,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
                       const SizedBox(width: 8),
                       Text(
                         'Preview in Default Application',
@@ -1157,10 +1221,7 @@ class _GenericPreview extends StatelessWidget {
 }
 
 class _VideoPreview extends StatelessWidget {
-  const _VideoPreview({
-    required this.fileName,
-    required this.accent,
-  });
+  const _VideoPreview({required this.fileName, required this.accent});
 
   final String fileName;
   final Color accent;
@@ -1190,10 +1251,7 @@ class _VideoPreview extends StatelessWidget {
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(28),
                 gradient: RadialGradient(
-                  colors: [
-                    accent.withValues(alpha: 0.15),
-                    Colors.transparent,
-                  ],
+                  colors: [accent.withValues(alpha: 0.15), Colors.transparent],
                   radius: 1.0,
                 ),
               ),
@@ -1249,7 +1307,10 @@ class _VideoPreview extends StatelessWidget {
                 ),
                 const SizedBox(height: 6),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
                   decoration: BoxDecoration(
                     color: Colors.white.withValues(alpha: 0.08),
                     borderRadius: BorderRadius.circular(8),
@@ -1280,7 +1341,10 @@ class _VideoPreview extends StatelessWidget {
                   bottomRight: Radius.circular(28),
                 ),
                 gradient: LinearGradient(
-                  colors: [Colors.transparent, Colors.black.withValues(alpha: 0.9)],
+                  colors: [
+                    Colors.transparent,
+                    Colors.black.withValues(alpha: 0.9),
+                  ],
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
                 ),
@@ -1307,7 +1371,11 @@ class _VideoPreview extends StatelessWidget {
                   const SizedBox(height: 12),
                   Row(
                     children: [
-                      const Icon(Icons.play_arrow_rounded, color: Colors.white, size: 22),
+                      const Icon(
+                        Icons.play_arrow_rounded,
+                        color: Colors.white,
+                        size: 22,
+                      ),
                       const SizedBox(width: 12),
                       Text(
                         '0:00 / --:--',
@@ -1318,11 +1386,23 @@ class _VideoPreview extends StatelessWidget {
                         ),
                       ),
                       const Spacer(),
-                      const Icon(Icons.volume_up_rounded, color: Colors.white70, size: 18),
+                      const Icon(
+                        Icons.volume_up_rounded,
+                        color: Colors.white70,
+                        size: 18,
+                      ),
                       const SizedBox(width: 16),
-                      const Icon(Icons.hd_rounded, color: Colors.white70, size: 18),
+                      const Icon(
+                        Icons.hd_rounded,
+                        color: Colors.white70,
+                        size: 18,
+                      ),
                       const SizedBox(width: 16),
-                      const Icon(Icons.fullscreen_rounded, color: Colors.white, size: 22),
+                      const Icon(
+                        Icons.fullscreen_rounded,
+                        color: Colors.white,
+                        size: 22,
+                      ),
                     ],
                   ),
                 ],
@@ -1336,10 +1416,7 @@ class _VideoPreview extends StatelessWidget {
 }
 
 class _AudioPreview extends StatelessWidget {
-  const _AudioPreview({
-    required this.fileName,
-    required this.accent,
-  });
+  const _AudioPreview({required this.fileName, required this.accent});
 
   final String fileName;
   final Color accent;
@@ -1389,7 +1466,10 @@ class _AudioPreview extends StatelessWidget {
                   height: 90,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white.withValues(alpha: 0.05), width: 3),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.05),
+                      width: 3,
+                    ),
                   ),
                   child: Center(
                     child: Container(
@@ -1462,7 +1542,9 @@ class _AudioPreview extends StatelessWidget {
                     child: LinearProgressIndicator(
                       value: 0.0,
                       minHeight: 5,
-                      backgroundColor: colorScheme.outlineVariant.withValues(alpha: 0.4),
+                      backgroundColor: colorScheme.outlineVariant.withValues(
+                        alpha: 0.4,
+                      ),
                       valueColor: AlwaysStoppedAnimation<Color>(accent),
                     ),
                   ),
@@ -1499,12 +1581,7 @@ class _AudioPreview extends StatelessWidget {
         ),
         borderRadius: BorderRadius.circular(3),
         boxShadow: highlight
-            ? [
-                BoxShadow(
-                  color: accent.withValues(alpha: 0.2),
-                  blurRadius: 4,
-                ),
-              ]
+            ? [BoxShadow(color: accent.withValues(alpha: 0.2), blurRadius: 4)]
             : null,
       ),
     );
@@ -1512,10 +1589,7 @@ class _AudioPreview extends StatelessWidget {
 }
 
 class _PdfPreview extends StatelessWidget {
-  const _PdfPreview({
-    required this.fileName,
-    required this.accent,
-  });
+  const _PdfPreview({required this.fileName, required this.accent});
 
   final String fileName;
   final Color accent;
@@ -1529,7 +1603,10 @@ class _PdfPreview extends StatelessWidget {
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(28),
         color: colorScheme.surface,
-        border: Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.5), width: 1.5),
+        border: Border.all(
+          color: colorScheme.outlineVariant.withValues(alpha: 0.5),
+          width: 1.5,
+        ),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withValues(alpha: 0.02),
@@ -1550,7 +1627,11 @@ class _PdfPreview extends StatelessWidget {
                   color: accent.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: Icon(Icons.picture_as_pdf_rounded, color: accent, size: 20),
+                child: Icon(
+                  Icons.picture_as_pdf_rounded,
+                  color: accent,
+                  size: 20,
+                ),
               ),
               const SizedBox(width: 10),
               Text(
@@ -1563,7 +1644,10 @@ class _PdfPreview extends StatelessWidget {
               ),
               const Spacer(),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
                 decoration: BoxDecoration(
                   color: colorScheme.surfaceContainerHigh,
                   borderRadius: BorderRadius.circular(10),
@@ -1571,7 +1655,11 @@ class _PdfPreview extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.layers_outlined, size: 12, color: colorScheme.onSurfaceVariant),
+                    Icon(
+                      Icons.layers_outlined,
+                      size: 12,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
                     const SizedBox(width: 4),
                     Text(
                       '1 / -- pages',
@@ -1592,7 +1680,9 @@ class _PdfPreview extends StatelessWidget {
               decoration: BoxDecoration(
                 color: colorScheme.surfaceContainerLow,
                 borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.3)),
+                border: Border.all(
+                  color: colorScheme.outlineVariant.withValues(alpha: 0.3),
+                ),
               ),
               padding: const EdgeInsets.all(22),
               child: Column(
@@ -1612,7 +1702,11 @@ class _PdfPreview extends StatelessWidget {
                       decoration: BoxDecoration(
                         color: colorScheme.surface,
                         borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.2)),
+                        border: Border.all(
+                          color: colorScheme.outlineVariant.withValues(
+                            alpha: 0.2,
+                          ),
+                        ),
                         boxShadow: [
                           BoxShadow(
                             color: Colors.black.withValues(alpha: 0.01),
@@ -1623,22 +1717,38 @@ class _PdfPreview extends StatelessWidget {
                       child: Stack(
                         children: [
                           Center(
-                            child: Icon(Icons.image_outlined, size: 54, color: colorScheme.outline.withValues(alpha: 0.6)),
+                            child: Icon(
+                              Icons.image_outlined,
+                              size: 54,
+                              color: colorScheme.outline.withValues(alpha: 0.6),
+                            ),
                           ),
                           // Premium Floating Zoom dock
                           Positioned(
                             bottom: 12,
                             right: 12,
                             child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
                               decoration: BoxDecoration(
-                                color: colorScheme.surfaceContainerHigh.withValues(alpha: 0.9),
+                                color: colorScheme.surfaceContainerHigh
+                                    .withValues(alpha: 0.9),
                                 borderRadius: BorderRadius.circular(8),
-                                border: Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.4)),
+                                border: Border.all(
+                                  color: colorScheme.outlineVariant.withValues(
+                                    alpha: 0.4,
+                                  ),
+                                ),
                               ),
                               child: Row(
                                 children: [
-                                  Icon(Icons.zoom_in_rounded, size: 14, color: colorScheme.primary),
+                                  Icon(
+                                    Icons.zoom_in_rounded,
+                                    size: 14,
+                                    color: colorScheme.primary,
+                                  ),
                                   const SizedBox(width: 4),
                                   Text(
                                     'FIT WIDTH',
@@ -1665,7 +1775,11 @@ class _PdfPreview extends StatelessWidget {
     );
   }
 
-  Widget _mockLine({required double widthFraction, required double height, required BuildContext context}) {
+  Widget _mockLine({
+    required double widthFraction,
+    required double height,
+    required BuildContext context,
+  }) {
     final colorScheme = Theme.of(context).colorScheme;
     return Container(
       height: height,
@@ -1679,10 +1793,7 @@ class _PdfPreview extends StatelessWidget {
 }
 
 class _DocPreview extends StatelessWidget {
-  const _DocPreview({
-    required this.fileName,
-    required this.accent,
-  });
+  const _DocPreview({required this.fileName, required this.accent});
 
   final String fileName;
   final Color accent;
@@ -1696,7 +1807,10 @@ class _DocPreview extends StatelessWidget {
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(28),
         color: colorScheme.surface,
-        border: Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.5), width: 1.5),
+        border: Border.all(
+          color: colorScheme.outlineVariant.withValues(alpha: 0.5),
+          width: 1.5,
+        ),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withValues(alpha: 0.02),
@@ -1736,7 +1850,9 @@ class _DocPreview extends StatelessWidget {
               decoration: BoxDecoration(
                 color: colorScheme.surfaceContainerLow,
                 borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.3)),
+                border: Border.all(
+                  color: colorScheme.outlineVariant.withValues(alpha: 0.3),
+                ),
               ),
               padding: const EdgeInsets.all(22),
               child: Column(
@@ -1747,12 +1863,25 @@ class _DocPreview extends StatelessWidget {
                     children: [
                       _toolbarIcon(Icons.format_bold_rounded, colorScheme),
                       _toolbarIcon(Icons.format_italic_rounded, colorScheme),
-                      _toolbarIcon(Icons.format_underlined_rounded, colorScheme),
+                      _toolbarIcon(
+                        Icons.format_underlined_rounded,
+                        colorScheme,
+                      ),
                       const SizedBox(width: 8),
-                      Container(width: 1, height: 16, color: colorScheme.outlineVariant),
+                      Container(
+                        width: 1,
+                        height: 16,
+                        color: colorScheme.outlineVariant,
+                      ),
                       const SizedBox(width: 8),
-                      _toolbarIcon(Icons.format_align_left_rounded, colorScheme),
-                      _toolbarIcon(Icons.format_align_center_rounded, colorScheme),
+                      _toolbarIcon(
+                        Icons.format_align_left_rounded,
+                        colorScheme,
+                      ),
+                      _toolbarIcon(
+                        Icons.format_align_center_rounded,
+                        colorScheme,
+                      ),
                     ],
                   ),
                   const SizedBox(height: 18),
@@ -1787,13 +1916,19 @@ class _DocPreview extends StatelessWidget {
       decoration: BoxDecoration(
         color: colorScheme.surface,
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: colorScheme.outlineVariant.withValues(alpha: 0.3)),
+        border: Border.all(
+          color: colorScheme.outlineVariant.withValues(alpha: 0.3),
+        ),
       ),
       child: Icon(icon, size: 14, color: colorScheme.onSurfaceVariant),
     );
   }
 
-  Widget _mockLine({required double widthFraction, required double height, required BuildContext context}) {
+  Widget _mockLine({
+    required double widthFraction,
+    required double height,
+    required BuildContext context,
+  }) {
     final colorScheme = Theme.of(context).colorScheme;
     return Container(
       height: height,
@@ -1858,4 +1993,4 @@ class _PortInfoRow extends StatelessWidget {
       ],
     );
   }
-}
+}

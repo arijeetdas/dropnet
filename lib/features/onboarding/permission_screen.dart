@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:go_router/go_router.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/state/app_state.dart';
 import '../../widgets/expressive_loader.dart';
@@ -95,6 +96,8 @@ class _PermissionScreenState extends ConsumerState<PermissionScreen> {
           .read(appControllerProvider.notifier)
           .setDownloadDirectory('/storage/emulated/0/Download/DropNet');
     } catch (_) {}
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('onboarding.completed', true);
     if (mounted) {
       GoRouter.of(context).go('/receive');
     }

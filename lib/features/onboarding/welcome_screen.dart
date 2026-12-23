@@ -19,18 +19,24 @@ class WelcomeScreen extends StatefulWidget {
 
 class _WelcomeScreenState extends State<WelcomeScreen> {
   Future<void> _onContinue() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('onboarding.completed', true);
     await Future<void>.delayed(const Duration(milliseconds: 220));
     if (!mounted) return;
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
       final manage = await Permission.manageExternalStorage.status;
       final storage = await Permission.storage.status;
       if (!mounted) return;
-      context.go(
-        manage.isGranted || storage.isGranted ? '/receive' : '/permission',
-      );
+      if (manage.isGranted || storage.isGranted) {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('onboarding.completed', true);
+        if (!mounted) return;
+        context.go('/receive');
+      } else {
+        context.go('/permission');
+      }
     } else {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('onboarding.completed', true);
+      if (!mounted) return;
       context.go('/receive');
     }
   }

@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import '../../widgets/app_header_back_button.dart';
+import '../../widgets/dropnet_toast.dart';
 import '../../core/state/app_state.dart';
 import '../../core/utils/dialog_utils.dart';
 import '../../core/utils/file_utils.dart';
@@ -81,17 +83,7 @@ class _AdvancedSettingsScreenState extends ConsumerState<AdvancedSettingsScreen>
             title: const Text('Advanced Settings'),
             pinned: true,
             backgroundColor: colorScheme.surface,
-            leading: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: IconButton.filled(
-                style: IconButton.styleFrom(
-                  backgroundColor: colorScheme.primaryContainer,
-                  foregroundColor: colorScheme.onPrimaryContainer,
-                ),
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: () => Navigator.of(context).maybePop(),
-              ),
-            ),
+            leading: const AppHeaderBackButton(usePrimaryContainer: true),
           ),
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
@@ -227,8 +219,9 @@ class _AdvancedSettingsScreenState extends ConsumerState<AdvancedSettingsScreen>
                                     const defaultPort = 45455;
                                     ref.read(appControllerProvider.notifier).setCustomListeningPort(defaultPort);
                                     _customPortController.text = defaultPort.toString();
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      const SnackBar(content: Text('Custom listening port reset to default (45455)')),
+                                    DropNetToast.info(
+                                      context,
+                                      'Custom listening port reset to default (45455)',
                                     );
                                   },
                                   icon: const Icon(Icons.undo_rounded, size: 16),
@@ -247,12 +240,14 @@ class _AdvancedSettingsScreenState extends ConsumerState<AdvancedSettingsScreen>
                                     if (parsed != null && parsed >= 1024 && parsed <= 65535) {
                                       ref.read(appControllerProvider.notifier).setCustomListeningPort(parsed);
                                       _customPortFocusNode.unfocus();
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(content: Text('Custom listening port applied: $parsed')),
+                                      DropNetToast.success(
+                                        context,
+                                        'Custom listening port applied: $parsed',
                                       );
                                     } else {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(content: Text('Invalid port. Must be between 1024 and 65535.')),
+                                      DropNetToast.error(
+                                        context,
+                                        'Invalid port. Must be between 1024 and 65535.',
                                       );
                                     }
                                   },
@@ -739,9 +734,7 @@ class _AdvancedSettingsScreenState extends ConsumerState<AdvancedSettingsScreen>
     final downloadDirectory = ref.read(appControllerProvider).downloadDirectory;
     await FileUtils.clearDropNetFolder(downloadDirectory);
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('DropNet folder cleared.')),
-    );
+    DropNetToast.success(context, 'DropNet folder cleared.');
   }
 
   Future<void> _showClearAppCacheDialog(BuildContext context) async {
@@ -866,9 +859,7 @@ class _AdvancedSettingsScreenState extends ConsumerState<AdvancedSettingsScreen>
 
     await ref.read(appControllerProvider.notifier).clearAppCacheNow();
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('App cache cleared.')),
-    );
+    DropNetToast.success(context, 'App cache cleared.');
   }
 
   Widget _buildConflictWrapper({required bool disabled, required Widget child}) {

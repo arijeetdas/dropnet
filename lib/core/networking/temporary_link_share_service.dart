@@ -537,6 +537,11 @@ class TemporaryLinkShareService {
       );
     }
 
+    final downloadAllBtn = _entries.isNotEmpty
+        ? '<button type="button" class="dn-btn dn-btn--primary dn-btn--sm" data-download-all aria-label="Download all ${_entries.length} files">'
+              '${WebPortalKit.downloadSvg}<span class="dn-btn-label">Download All</span></button>'
+        : '';
+
     return '''
 <!DOCTYPE html>
 <html lang="en">
@@ -565,8 +570,11 @@ ${WebPortalKit.head(title: '${_state.deviceName} · DropNet Temporary Share', ve
     </section>
     <section class="dn-card dn-share-files dn-rise" style="--d:1" aria-labelledby="filesHeading">
       <header class="dn-section-head">
-        <h2 id="filesHeading">Shared files</h2>
-        <span class="dn-count">${_entries.length}</span>
+        <div class="dn-section-head-left">
+          <h2 id="filesHeading">Shared files</h2>
+          <span class="dn-count">${_entries.length}</span>
+        </div>
+        $downloadAllBtn
       </header>
       <ul class="dn-file-list">$filesHtml</ul>
     </section>

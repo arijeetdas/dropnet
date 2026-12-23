@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../widgets/app_header_back_button.dart';
+import '../../widgets/dropnet_toast.dart';
 import '../../core/state/app_state.dart';
 import '../../models/favorite_peer_model.dart';
 
@@ -17,13 +19,7 @@ class FavoriteDevicesScreen extends ConsumerWidget {
           SliverAppBar.medium(
             title: const Text('Favorite Devices'),
             pinned: true,
-            leading: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: IconButton.filledTonal(
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: () => Navigator.of(context).maybePop(),
-              ),
-            ),
+            leading: const AppHeaderBackButton(),
           ),
           if (state.favoritePeers.isEmpty)
             SliverFillRemaining(
@@ -65,11 +61,7 @@ class FavoriteDevicesScreen extends ConsumerWidget {
                       if (!context.mounted) {
                         return;
                       }
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('Removed from favorites.'),
-                        ),
-                      );
+                      DropNetToast.info(context, 'Removed from favorites.');
                     },
                   );
                 },

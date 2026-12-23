@@ -83,7 +83,60 @@ class DiscoveryService {
   final Set<String> _probedDeviceIds = {};
   bool _identityLoaded = false;
   String? _cachedLocalIp;
+  Set<String> _cachedAllLocalIps = <String>{};
   DateTime? _lastIpCacheTime;
+
+  /// Unified self-peer filter: rejects any peer matching our device ID,
+  /// our local TLS certificate fingerprint, loopback, or any local adapter IP.
+  bool _isSelfPeer({
+    String? deviceId,
+    String? tlsSha256,
+    String? ipAddress,
+  }) {
+    final normId = (deviceId ?? '').trim();
+    if (normId.isNotEmpty && _deviceId.isNotEmpty && normId == _deviceId) {
+      return true;
+    }
+    final normSha = (tlsSha256 ?? '').trim().toLowerCase();
+    final localSha = _tlsCertificateFingerprint.trim().toLowerCase();
+    if (normSha.isNotEmpty && localSha.isNotEmpty && normSha == localSha) {
+      return true;
+    }
+    final normIp = (ipAddress ?? '').trim();
+    if (normIp.isNotEmpty) {
+      if (normIp == '127.0.0.1' ||
+          normIp == '::1' ||
+          normIp == '0.0.0.0' ||
+          normIp.startsWith('127.')) {
+        return true;
+      }
+      if (_cachedLocalIp != null &&
+          _cachedLocalIp!.isNotEmpty &&
+          normIp == _cachedLocalIp) {
+        return true;
+      }
+      if (_cachedAllLocalIps.contains(normIp)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @visibleForTesting
+  void setLocalIdentityForTest({
+    String? deviceId,
+    String? tlsCertificateSha256,
+    Iterable<String>? localIps,
+  }) {
+    if (deviceId != null) _deviceId = deviceId;
+    if (tlsCertificateSha256 != null) {
+      _tlsCertificateFingerprint = tlsCertificateSha256.trim().toLowerCase();
+    }
+    if (localIps != null) {
+      _cachedAllLocalIps = localIps.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
+      _cachedLocalIp = _cachedAllLocalIps.isEmpty ? null : _cachedAllLocalIps.first;
+    }
+  }
 
   Stream<List<DeviceModel>> get devicesStream => _devicesController.stream;
   String get deviceName => '$_deviceBaseName #$_deviceNumber';
@@ -107,6 +160,12 @@ class DiscoveryService {
     await _refreshTlsFingerprintAndCertificate();
     return _tlsCertificateFingerprint;
   }
+
+  /// Loads persisted local identity (`dropnet_identity.json`, manufacturer,
+  /// CPU architecture) without binding any UDP socket or mDNS service.
+  Future<void> ensureIdentityLoaded() => _loadIdentity();
+
+  DeviceType get effectiveDeviceType => _detectType();
 
   // start() has real async work (socket bind, mDNS setup) between the
   // "already running?" check and actually setting _socket/starting timers.
@@ -337,6 +396,13 @@ class DiscoveryService {
   }
 
   void addManualDevice(DeviceModel device) {
+    if (_isSelfPeer(
+      deviceId: device.deviceId,
+      tlsSha256: device.tlsCertificateSha256,
+      ipAddress: device.ipAddress,
+    )) {
+      return;
+    }
     final key = device.deviceId.trim().isEmpty ? device.ipAddress : device.deviceId.trim();
     _upsertDiscoveredDevice(key, device);
     _manualDeviceIds.add(key);
@@ -346,6 +412,13 @@ class DiscoveryService {
   /// device. Never overrides an entry that discovery or the user already
   /// added, and never marks it as a manual connection.
   void addProbedDevice(DeviceModel device) {
+    if (_isSelfPeer(
+      deviceId: device.deviceId,
+      tlsSha256: device.tlsCertificateSha256,
+      ipAddress: device.ipAddress,
+    )) {
+      return;
+    }
     final key = device.deviceId.trim().isEmpty ? device.ipAddress : device.deviceId.trim();
     if (_devices.containsKey(key) || _manualDeviceIds.contains(key)) {
       return;
@@ -367,6 +440,13 @@ class DiscoveryService {
   /// Updates an existing subnet-probed peer's details and freshness after a
   /// direct TCP re-probe, without marking it as manual.
   void upsertProbedDevice(DeviceModel device) {
+    if (_isSelfPeer(
+      deviceId: device.deviceId,
+      tlsSha256: device.tlsCertificateSha256,
+      ipAddress: device.ipAddress,
+    )) {
+      return;
+    }
     final key = device.deviceId.trim().isEmpty ? device.ipAddress : device.deviceId.trim();
     if (_manualDeviceIds.contains(key)) {
       return;
@@ -810,7 +890,11 @@ class DiscoveryService {
 
     final incoming = DeviceModel.fromJson(payloadMap);
     final incomingId = incoming.deviceId.trim();
-    if (incomingId.isNotEmpty && incomingId == _deviceId) {
+    if (_isSelfPeer(
+      deviceId: incomingId,
+      tlsSha256: incoming.tlsCertificateSha256,
+      ipAddress: senderAddress.address,
+    )) {
       return;
     }
 
@@ -1218,7 +1302,11 @@ class DiscoveryService {
       return;
     }
     final resolvedId = rawId.isNotEmpty ? rawId : host;
-    if (resolvedId == _deviceId) {
+    if (_isSelfPeer(
+      deviceId: resolvedId,
+      tlsSha256: tlsCertificateSha256,
+      ipAddress: host,
+    )) {
       return;
     }
     _upsertDiscoveredDevice(
@@ -1281,7 +1369,7 @@ class DiscoveryService {
     if (usable.isNotEmpty) {
       return usable.first;
     }
-    return ipv4.first;
+    return '';
   }
 
   // Source address of the last UDP presence packet per device. A datagram's
@@ -1294,6 +1382,13 @@ class DiscoveryService {
     DeviceModel device, {
     bool fromUdp = false,
   }) {
+    if (_isSelfPeer(
+      deviceId: device.deviceId,
+      tlsSha256: device.tlsCertificateSha256,
+      ipAddress: device.ipAddress,
+    )) {
+      return;
+    }
     final normalizedKey = key.trim().isEmpty ? device.ipAddress : key.trim();
     final now = DateTime.now();
     _udpConfirmedAddresses.removeWhere(
@@ -1478,6 +1573,9 @@ class DiscoveryService {
       wifiIp = (await _networkInfoValue(_networkInfo.getWifiIP))?.trim() ?? '';
     } catch (_) {}
     final interfaces = await _listEligibleIpv4Addresses();
+    if (interfaces.isNotEmpty) {
+      _cachedAllLocalIps = interfaces.map((e) => e.address.address).toSet();
+    }
 
     String result = '';
     if (_isUsableIpv4(normalizedPeerIp)) {
@@ -1531,7 +1629,9 @@ class DiscoveryService {
       return const <String>[];
     }
     interfaces.sort(_compareIpv4Endpoints);
-    return interfaces.map((e) => e.address.address).toList(growable: false);
+    final ips = interfaces.map((e) => e.address.address).toList(growable: false);
+    _cachedAllLocalIps = ips.toSet();
+    return ips;
   }
 
   Future<void> randomizeBaseName() async {

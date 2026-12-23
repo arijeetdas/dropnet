@@ -27,6 +27,7 @@ import '../../models/device_model.dart';
 import '../../widgets/macos_smiling_logo.dart';
 import '../../widgets/chromeos_logo.dart';
 import '../../widgets/adaptive_nav_scaffold.dart';
+import '../../widgets/dropnet_toast.dart';
 import '../../widgets/pairing_code_dialog.dart';
 import '../../widgets/tab_shell_scope.dart';
 import '../../widgets/expressive_loader.dart';
@@ -204,16 +205,17 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
               return;
             }
             final missing = pending.length - added;
-            ScaffoldMessenger.of(this.context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  missing > 0 && added == 0
-                      ? 'The shared file(s) could not be opened. Try sharing again.'
-                      : missing > 0
-                      ? '$added shared file(s) added. $missing could not be opened.'
-                      : '$added shared file(s) added.',
-                ),
-              ),
+            final importMsg = missing > 0 && added == 0
+                ? 'The shared file(s) could not be opened. Try sharing again.'
+                : missing > 0
+                ? '$added shared file(s) added. $missing could not be opened.'
+                : '$added shared file(s) added.';
+            DropNetToast.show(
+              this.context,
+              importMsg,
+              tone: missing > 0
+                  ? DropNetToastTone.warning
+                  : DropNetToastTone.success,
             );
           }
         } finally {
@@ -760,7 +762,6 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
     if (!mounted || !_isShellBranchActive(context)) {
       return;
     }
-    final messenger = ScaffoldMessenger.of(context);
     final dropped = detail.files
         .map((file) => file.path.trim())
         .where((path) => path.isNotEmpty)
@@ -770,13 +771,12 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
     }
 
     await _addPaths(dropped);
-    if (!mounted) {
+    if (!context.mounted) {
       return;
     }
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text('${dropped.length} item(s) added from drag and drop.'),
-      ),
+    DropNetToast.success(
+      context,
+      '${dropped.length} item(s) added from drag and drop.',
     );
   }
 
@@ -1198,8 +1198,9 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
                           ? null
                           : () {
                               ref.read(appControllerProvider.notifier).removeManualDevice(device);
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text('${device.deviceName} disconnected.')),
+                              DropNetToast.info(
+                                context,
+                                '${device.deviceName} disconnected.',
                               );
                             },
                       icon: Icon(
@@ -1630,14 +1631,12 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
     if (!mounted) {
       return;
     }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          favorite
-              ? 'Removed from favorite devices.'
-              : 'Added to favorite devices.',
-        ),
-      ),
+    DropNetToast.show(
+      context,
+      favorite
+          ? 'Removed from favorite devices.'
+          : 'Added to favorite devices.',
+      tone: favorite ? DropNetToastTone.info : DropNetToastTone.success,
     );
   }
 
@@ -2006,10 +2005,9 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
         if (!mounted) {
           return;
         }
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Could not extract APK from selected apps.'),
-          ),
+        DropNetToast.error(
+          context,
+          'Could not extract APK from selected apps.',
         );
         return;
       }
@@ -2018,12 +2016,9 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
       if (!mounted) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '${apkPaths.length} APK file(s) added from installed apps.',
-          ),
-        ),
+      DropNetToast.success(
+        context,
+        '${apkPaths.length} APK file(s) added from installed apps.',
       );
     } finally {
       closeExtractionDialog();
@@ -2091,9 +2086,7 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
       if (!mounted) {
         return;
       }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Error adding text: $e')));
+      DropNetToast.error(context, 'Error adding text: $e');
     }
   }
 
@@ -2305,22 +2298,12 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
       }
 
       if (deviceTargets.isNotEmpty) {
-        if (appState.parallelSendingEnabled) {
-          final futures = deviceTargets.map((device) async {
-            try {
-              await controller.sendFiles(device, files);
-              return (device: device, success: true, error: null);
-            } catch (error) {
-              return (device: device, success: false, error: error);
-            }
-          });
-          final results = await Future.wait(futures);
-          for (final res in results) {
-            if (res.success) {
-              sentToDevices++;
-            } else {
-              failedTargets.add('${res.device.taggedName}: ${res.error}');
-            }
+        if (appState.parallelSendingEnabled && deviceTargets.length > 1) {
+          try {
+            await controller.sendFilesParallel(deviceTargets, files);
+            sentToDevices += deviceTargets.length;
+          } catch (error) {
+            failedTargets.add('Parallel send: $error');
           }
         } else {
           for (final device in deviceTargets) {
@@ -2340,31 +2323,24 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
           peerIds: webPeerIds,
         );
         if (mounted && copied > 0) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                '$copied file(s) shared for ${webPeerIds.length} connected web peer(s).',
-              ),
-            ),
+          DropNetToast.success(
+            context,
+            '$copied file(s) shared for ${webPeerIds.length} connected web peer(s).',
           );
         }
       }
 
       if (mounted) {
         if (failedTargets.isEmpty) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'Transfer prepared for $sentToDevices device(s)${webPeerIds.isNotEmpty ? ' and ${webPeerIds.length} web peer(s)' : ''}.',
-              ),
-            ),
+          DropNetToast.success(
+            context,
+            'Transfer prepared for $sentToDevices device(s)${webPeerIds.isNotEmpty ? ' and ${webPeerIds.length} web peer(s)' : ''}.',
           );
         } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(failedTargets.join('\n')),
-              duration: const Duration(seconds: 6),
-            ),
+          DropNetToast.error(
+            context,
+            failedTargets.join('\n'),
+            duration: const Duration(seconds: 6),
           );
         }
       }
@@ -2415,16 +2391,12 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
         return;
       }
       final url = ref.read(appControllerProvider).tempLinkShare.url;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Temporary share started: $url')));
+      DropNetToast.success(context, 'Temporary share started: $url');
     } catch (error) {
       if (!mounted) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not start temporary share: $error')),
-      );
+      DropNetToast.error(context, 'Could not start temporary share: $error');
     }
   }
 
@@ -2552,9 +2524,7 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
     if (!mounted) {
       return;
     }
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Temporary share stopped.')));
+    DropNetToast.info(context, 'Temporary share stopped.');
   }
 
   Future<void> _copyTemporaryShareLink(String url) async {
@@ -2566,9 +2536,7 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
     if (!mounted) {
       return;
     }
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Link copied to clipboard.')));
+    DropNetToast.success(context, 'Link copied to clipboard.');
   }
 
   void _showTempShareQrDialog(String url) {
@@ -2983,9 +2951,7 @@ class _SendFilesScreenState extends ConsumerState<SendFilesScreen> {
     if (!mounted) {
       return;
     }
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
+    DropNetToast.info(context, message);
   }
 }
 
@@ -3904,8 +3870,9 @@ class _ManualConnectDialogState extends ConsumerState<_ManualConnectDialog>
                   onPressed: () {
                     widget.onDeviceDisconnected(_foundDevice!);
                     Navigator.of(context).pop();
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('${_foundDevice!.deviceName} disconnected.')),
+                    DropNetToast.info(
+                      context,
+                      '${_foundDevice!.deviceName} disconnected.',
                     );
                   },
                   style: OutlinedButton.styleFrom(

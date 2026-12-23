@@ -1,4 +1,7 @@
 import 'package:material_ui/material_ui.dart';
+
+import '../../widgets/app_header_back_button.dart';
+import '../../widgets/dropnet_toast.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -33,9 +36,7 @@ class _SharedTextScreenState extends State<SharedTextScreen> {
       return;
     }
     setState(() => _copied = true);
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Text copied to clipboard.')));
+    DropNetToast.success(context, 'Text copied to clipboard.');
   }
 
   Future<void> _openLink() async {
@@ -54,13 +55,7 @@ class _SharedTextScreenState extends State<SharedTextScreen> {
       backgroundColor: colorScheme.surface,
       appBar: AppBar(
         title: const Text('Shared Text'),
-        leading: Padding(
-          padding: const EdgeInsets.all(8.0),
-          child: IconButton.filledTonal(
-            icon: const Icon(Icons.arrow_back_rounded),
-            onPressed: () => Navigator.of(context).maybePop(),
-          ),
-        ),
+        leading: const AppHeaderBackButton(),
       ),
       body: Container(
         decoration: BoxDecoration(

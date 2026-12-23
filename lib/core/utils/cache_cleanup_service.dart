@@ -33,6 +33,49 @@ class CacheCleanupService {
   static const Duration _webPendingMaxAge = Duration(minutes: 30);
   static const Duration _webSessionsMaxAge = Duration(minutes: 30);
 
+  /// On Windows and Linux, `path_provider.getTemporaryDirectory()` returns the
+  /// shared OS temp folder (`%TEMP%` / `/tmp`), NOT a private app sandbox.
+  /// Never wipe unrelated applications' temp files when [tempDir] points to
+  /// [Directory.systemTemp] — only DropNet-owned entries (`dropnet_*`).
+  static bool _isSharedOsTempDir(Directory tempDir) {
+    if (!Platform.isWindows && !Platform.isLinux) return false;
+    return p.normalize(tempDir.path).toLowerCase() ==
+        p.normalize(Directory.systemTemp.path).toLowerCase();
+  }
+
+  static Future<void> _sweepTempDirectory({
+    List<String> excludePaths = const [],
+    Set<String> preserveNames = const <String>{},
+  }) async {
+    final tempDir = await getTemporaryDirectory();
+    if (_isSharedOsTempDir(tempDir)) {
+      if (!await tempDir.exists()) return;
+      final normalizedExcludes = excludePaths
+          .map((path) => p.normalize(path))
+          .where((value) => value.isNotEmpty)
+          .toSet();
+      await for (final entity in tempDir.list(followLinks: false)) {
+        final name = p.basename(entity.path).toLowerCase();
+        if (!name.startsWith('dropnet_')) continue;
+        if (preserveNames.contains(name)) continue;
+        final normalized = p.normalize(entity.path);
+        if (normalizedExcludes.contains(normalized) ||
+            normalizedExcludes.any((path) => p.isWithin(normalized, path))) {
+          continue;
+        }
+        try {
+          await entity.delete(recursive: true);
+        } catch (_) {}
+      }
+      return;
+    }
+    await _clearDirectoryContents(
+      tempDir,
+      excludePaths: excludePaths,
+      preserveNames: preserveNames,
+    );
+  }
+
   /// Wipes the app's OS temp/cache directory. Safe only at cold start, before
   /// any screen could be holding a path into it as a pending selection.
   /// [excludePaths] protects files a share-intent cold launch just staged
@@ -42,9 +85,7 @@ class CacheCleanupService {
     String? shareExtensionInboxPath,
   }) async {
     try {
-      final tempDir = await getTemporaryDirectory();
-      await _clearDirectoryContents(
-        tempDir,
+      await _sweepTempDirectory(
         excludePaths: excludePaths,
         preserveNames: _preservedTopLevelNames,
       );
@@ -84,8 +125,7 @@ class CacheCleanupService {
   /// since the user explicitly confirmed it.
   static Future<void> clearAllNow({String? dropNetRootDirectory}) async {
     try {
-      final tempDir = await getTemporaryDirectory();
-      await _clearDirectoryContents(tempDir);
+      await _sweepTempDirectory();
     } catch (_) {}
     try {
       final pending = Directory(

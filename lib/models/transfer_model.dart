@@ -21,6 +21,8 @@ class TransferModel {
     required this.deviceName,
     required this.startedAt,
     required this.direction,
+    this.transferStartedAt,
+    this.completedAt,
     this.localPath,
     this.eta,
     this.sha256,
@@ -40,6 +42,11 @@ class TransferModel {
   final TransferStatus status;
   final String deviceName;
   final DateTime startedAt;
+  /// Exact timestamp when active data transfer began (after receiver approval).
+  /// Null while awaiting approval (`connecting`/`pending`) so session timers
+  /// stay synchronized between sender and receiver.
+  final DateTime? transferStartedAt;
+  final DateTime? completedAt;
   final TransferDirection direction;
   final String? localPath;
   final Duration? eta;
@@ -60,6 +67,8 @@ class TransferModel {
     TransferStatus? status,
     String? deviceName,
     DateTime? startedAt,
+    DateTime? transferStartedAt,
+    DateTime? completedAt,
     TransferDirection? direction,
     String? localPath,
     Duration? eta,
@@ -80,6 +89,8 @@ class TransferModel {
       status: status ?? this.status,
       deviceName: deviceName ?? this.deviceName,
       startedAt: startedAt ?? this.startedAt,
+      transferStartedAt: transferStartedAt ?? this.transferStartedAt,
+      completedAt: completedAt ?? this.completedAt,
       direction: direction ?? this.direction,
       localPath: localPath ?? this.localPath,
       eta: eta ?? this.eta,

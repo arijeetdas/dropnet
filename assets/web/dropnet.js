@@ -77,6 +77,52 @@
     link._dnTimer = setTimeout(function () { link.classList.remove('is-started'); }, 2600);
   });
 
+  // One-click Download All for Temporary Share.
+  document.addEventListener('click', function (event) {
+    var btn = event.target.closest ? event.target.closest('[data-download-all]') : null;
+    if (!btn || btn.disabled) return;
+    var links = Array.prototype.slice.call(document.querySelectorAll('.dn-file-list a[data-download]'));
+    if (!links.length) return;
+
+    btn.disabled = true;
+    btn.classList.add('is-busy');
+    var labelEl = btn.querySelector('.dn-btn-label');
+    var originalLabel = labelEl ? labelEl.textContent : 'Download All';
+    var total = links.length;
+    var index = 0;
+
+    function triggerNext() {
+      if (index >= total) {
+        btn.disabled = false;
+        btn.classList.remove('is-busy');
+        if (labelEl) labelEl.textContent = originalLabel;
+        toast('Started downloading ' + total + (total === 1 ? ' file' : ' files'), 'ok');
+        return;
+      }
+      var link = links[index];
+      var href = link.getAttribute('href');
+      if (labelEl) {
+        labelEl.textContent = 'Downloading ' + (index + 1) + '/' + total + '...';
+      }
+      if (href) {
+        var anchor = document.createElement('a');
+        anchor.href = href;
+        anchor.setAttribute('download', '');
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        if (anchor.parentNode) anchor.parentNode.removeChild(anchor);
+        link.classList.add('is-started');
+        clearTimeout(link._dnTimer);
+        link._dnTimer = setTimeout(function () { link.classList.remove('is-started'); }, 2600);
+      }
+      index += 1;
+      setTimeout(triggerNext, 450);
+    }
+
+    triggerNext();
+  });
+
   var ICONS = {
     ok: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 3 3 5-6"/></svg>',
     error: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></svg>',

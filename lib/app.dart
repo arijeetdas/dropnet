@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'widgets/dropnet_toast.dart';
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -267,6 +269,7 @@ class _DropNetAppState extends ConsumerState<DropNetApp> {
       );
 
   Future<void> _checkAndroidPermissionAndRedirect() async {
+    if (!_startupRouteReady) return;
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
 
     final prefs = await SharedPreferences.getInstance();
@@ -468,8 +471,7 @@ class _DropNetAppState extends ConsumerState<DropNetApp> {
           .consumeNextPendingSystemMessage();
       if (pendingMessage != null) {
         final activeContext = _rootNavigatorKey.currentContext ?? context;
-        final messenger = ScaffoldMessenger.maybeOf(activeContext);
-        messenger?.showSnackBar(SnackBar(content: Text(pendingMessage)));
+        DropNetToast.info(activeContext, pendingMessage);
       }
 
       if (pairingChanged) {
@@ -701,6 +703,14 @@ class _DropNetAppState extends ConsumerState<DropNetApp> {
         final effectiveSeed = themeSettings.useSystemAccent
             ? (dynamicSeed ?? Colors.indigo)
             : themeSettings.themeSeed;
+        final lightScheme = ColorScheme.fromSeed(
+          seedColor: effectiveSeed,
+          brightness: Brightness.light,
+        );
+        final darkScheme = ColorScheme.fromSeed(
+          seedColor: effectiveSeed,
+          brightness: Brightness.dark,
+        );
         return MaterialApp.router(
           title: 'DropNet',
           debugShowCheckedModeBanner: false,
@@ -726,8 +736,8 @@ class _DropNetAppState extends ConsumerState<DropNetApp> {
           themeMode: themeSettings.themeMode,
           theme: ThemeData(
             useMaterial3: true,
-            brightness: Brightness.light,
-            colorSchemeSeed: effectiveSeed,
+            colorScheme: lightScheme,
+            snackBarTheme: DropNetToast.snackBarTheme(lightScheme),
             pageTransitionsTheme: const PageTransitionsTheme(
               builders: {
                 TargetPlatform.android: ZoomPageTransitionsBuilder(),
@@ -746,8 +756,8 @@ class _DropNetAppState extends ConsumerState<DropNetApp> {
           ),
           darkTheme: ThemeData(
             useMaterial3: true,
-            brightness: Brightness.dark,
-            colorSchemeSeed: effectiveSeed,
+            colorScheme: darkScheme,
+            snackBarTheme: DropNetToast.snackBarTheme(darkScheme),
             pageTransitionsTheme: const PageTransitionsTheme(
               builders: {
                 TargetPlatform.android: ZoomPageTransitionsBuilder(),
@@ -882,18 +892,15 @@ class _DropNetAppState extends ConsumerState<DropNetApp> {
       return;
     }
 
-    final messenger = ScaffoldMessenger.maybeOf(activeContext);
     if (approved == true) {
-      messenger?.showSnackBar(
-        SnackBar(
-          content: Text('${request.fromDeviceName} paired successfully.'),
-        ),
+      DropNetToast.success(
+        activeContext,
+        '${request.fromDeviceName} paired successfully.',
       );
     } else {
-      messenger?.showSnackBar(
-        const SnackBar(
-          content: Text('Pairing verification failed or canceled.'),
-        ),
+      DropNetToast.warning(
+        activeContext,
+        'Pairing verification failed or canceled.',
       );
     }
   }
@@ -1438,12 +1445,9 @@ class _DropNetAppState extends ConsumerState<DropNetApp> {
         if (!stillPending && expiredSender != null) {
           final messengerContext = _rootNavigatorKey.currentContext;
           if (messengerContext != null) {
-            ScaffoldMessenger.maybeOf(messengerContext)?.showSnackBar(
-              SnackBar(
-                content: Text(
-                  'Transfer request from $expiredSender expired or was withdrawn.',
-                ),
-              ),
+            DropNetToast.warning(
+              messengerContext,
+              'Transfer request from $expiredSender expired or was withdrawn.',
             );
           }
         }

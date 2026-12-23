@@ -55,6 +55,7 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        manifestPlaceholders["appName"] = "DropNet"
         resourceConfigurations += listOf("en")
         ndk {
             debugSymbolLevel = "NONE"
@@ -75,6 +76,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".beta"
+            manifestPlaceholders["appName"] = "DropNet Beta"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

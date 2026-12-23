@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../widgets/app_header_back_button.dart';
+import '../../widgets/dropnet_toast.dart';
 import '../../core/state/app_state.dart';
 import '../../core/utils/dialog_utils.dart';
 import '../../models/private_network_profile.dart';
@@ -40,17 +42,7 @@ class _PrivateNetworksScreenState
             title: const Text('Private Networks'),
             pinned: true,
             backgroundColor: colorScheme.surface,
-            leading: Padding(
-              padding: const EdgeInsets.all(8),
-              child: IconButton.filled(
-                style: IconButton.styleFrom(
-                  backgroundColor: colorScheme.primaryContainer,
-                  foregroundColor: colorScheme.onPrimaryContainer,
-                ),
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: () => Navigator.of(context).maybePop(),
-              ),
-            ),
+            leading: const AppHeaderBackButton(usePrimaryContainer: true),
             actions: [
               Padding(
                 padding: const EdgeInsets.only(right: 8),
@@ -809,8 +801,7 @@ class _PrivateNetworksScreenState
 
   void _showSnackBar(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+    DropNetToast.info(context, message);
   }
 }
 
@@ -1463,7 +1454,7 @@ class _ProfileFormDialogState extends State<_ProfileFormDialog> {
   }
 
   void _showError(String msg) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    DropNetToast.error(context, msg);
   }
 }
 

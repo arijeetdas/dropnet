@@ -1,4 +1,6 @@
 import 'package:material_ui/material_ui.dart';
+
+import '../../widgets/app_header_back_button.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/state/app_state.dart';
@@ -13,13 +15,7 @@ class ActiveTransfersScreen extends ConsumerWidget {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Active Transfers'),
-        leading: Padding(
-          padding: const EdgeInsets.all(8.0),
-          child: IconButton.filledTonal(
-            icon: const Icon(Icons.arrow_back_rounded),
-            onPressed: () => Navigator.of(context).maybePop(),
-          ),
-        ),
+        leading: const AppHeaderBackButton(),
       ),
       body: Center(
         child: ConstrainedBox(

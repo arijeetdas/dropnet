@@ -1,4 +1,6 @@
 import 'package:material_ui/material_ui.dart';
+
+import '../../widgets/dropnet_toast.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -175,9 +177,7 @@ class _WebModeScreenState extends ConsumerState<WebModeScreen> {
       if (!mounted) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not start web server: $error')),
-      );
+      DropNetToast.error(context, 'Could not start web server: $error');
     }
   }
 
@@ -875,9 +875,7 @@ class _WebModeScreenState extends ConsumerState<WebModeScreen> {
                                 onPressed: () async {
                                   await Clipboard.setData(ClipboardData(text: url));
                                   if (!context.mounted) return;
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(content: Text('Portal link copied.')),
-                                  );
+                                  DropNetToast.success(context, 'Portal link copied.');
                                 },
                               ),
                               _ActionLinkButton(

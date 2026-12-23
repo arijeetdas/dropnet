@@ -18,6 +18,8 @@ import '../../core/utils/file_utils.dart';
 import '../../core/utils/update_link.dart';
 import '../../core/platform/device_environment.dart';
 import '../../widgets/chromeos_logo.dart';
+import '../../widgets/app_header_back_button.dart';
+import '../../widgets/dropnet_toast.dart';
 import '../../widgets/macos_smiling_logo.dart';
 import '../../widgets/platform_logo.dart';
 import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
@@ -149,17 +151,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             title: const Text('Settings'),
             pinned: true,
             backgroundColor: colorScheme.surface,
-            leading: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: IconButton.filled(
-                style: IconButton.styleFrom(
-                  backgroundColor: colorScheme.primaryContainer,
-                  foregroundColor: colorScheme.onPrimaryContainer,
-                ),
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: () => Navigator.of(context).maybePop(),
-              ),
-            ),
+            leading: const AppHeaderBackButton(usePrimaryContainer: true),
           ),
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
@@ -199,7 +191,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           await ref.read(appControllerProvider.notifier).randomizeDeviceName();
                           _nameController.text = ref.read(appControllerProvider).localDeviceBaseName;
                           if (!context.mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Name randomized.')));
+                          DropNetToast.success(context, 'Name randomized.');
                         },
                         icon: const Icon(Icons.casino_rounded, size: 18),
                         label: const Text('Randomize'),
@@ -243,7 +235,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             await ref.read(appControllerProvider.notifier).resetDeviceManufacturerToAuto();
                             _manufacturerController.text = ref.read(appControllerProvider).localDeviceManufacturer;
                             if (!context.mounted) return;
-                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Manufacturer reset to auto.')));
+                            DropNetToast.success(context, 'Manufacturer reset to auto.');
                           },
                           icon: const Icon(Icons.autorenew_rounded, size: 18),
                           label: const Text('Reset Auto'),
@@ -1476,7 +1468,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
 
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Save location updated.')));
+    DropNetToast.success(context, 'Save location updated.');
   }
 
   Future<({bool categorize, bool remember})?> _showCategorizeFoldersDialog(
@@ -1959,10 +1951,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     try {
       await ref.read(appControllerProvider.notifier).unpairTrustedPeer(peer);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Trusted device removed.')));
+      DropNetToast.info(context, 'Trusted device removed.');
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$error')));
+      DropNetToast.error(context, '$error');
     }
   }
 

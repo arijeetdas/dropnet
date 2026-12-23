@@ -16,6 +16,12 @@ import '../../models/favorite_peer_model.dart';
 import '../../models/private_network_profile.dart';
 import '../../models/trusted_peer_model.dart';
 import '../../models/transfer_model.dart';
+import '../engine/dropnet_engine_provider.dart';
+import '../engine/network_config_coordinator.dart';
+import '../engine/network_engine_contract.dart';
+import '../engine/peer_trust_coordinator.dart';
+import '../engine/transfer_session_coordinator.dart';
+import '../networking/apple_mdns_bridge.dart';
 import '../networking/private_profile_manager.dart';
 import '../platform/media_store_service.dart';
 import '../platform/share_intent_service.dart';
@@ -542,6 +548,7 @@ final appControllerProvider = NotifierProvider<AppController, AppState>(
 );
 
 class AppController extends Notifier<AppState> {
+  late final DropNetNetworkEngine _engine;
   late final DiscoveryService _discovery;
   late final TcpTransferService _transfer;
   late final WebServerService _web;
@@ -549,9 +556,19 @@ class AppController extends Notifier<AppState> {
   late final ShareIntentService _shareIntent;
   late final MediaStoreService _mediaStore;
   late final HistoryDatabaseService _historyDb;
+  AppleMdnsBridge? _appleMdnsBridge;
+  String _supportDirPath = '';
+  String _localTlsSha256 = '';
+
+  final NetworkConfigCoordinator _configCoordinator =
+      const NetworkConfigCoordinator();
+  final PeerTrustCoordinator _trustCoordinator = const PeerTrustCoordinator();
+  final TransferSessionCoordinator _sessionCoordinator =
+      TransferSessionCoordinator();
 
   @override
   AppState build() {
+    _engine = ref.read(networkEngineProvider);
     _discovery = ref.read(discoveryServiceProvider);
     _transfer = ref.read(tcpTransferServiceProvider);
     _web = ref.read(webServerServiceProvider);
@@ -559,6 +576,9 @@ class AppController extends Notifier<AppState> {
     _shareIntent = ref.read(shareIntentServiceProvider);
     _mediaStore = ref.read(mediaStoreServiceProvider);
     _historyDb = ref.read(historyDatabaseServiceProvider);
+    if (_engine.isRustBacked && AppleMdnsBridge.isSupported) {
+      _appleMdnsBridge = AppleMdnsBridge(_engine);
+    }
     ref.onDispose(_disposeResources);
     return AppState.initial();
   }
@@ -598,13 +618,15 @@ class AppController extends Notifier<AppState> {
 
   StreamSubscription<List<DeviceModel>>? _devicesSub;
   StreamSubscription<List<TransferModel>>? _activeSub;
-  StreamSubscription<TransferModel>? _completedTransferSub;
+  StreamSubscription<({TransferModel transfer, Duration duration})>?
+      _completedTransferSub;
   StreamSubscription<List<TransferHistoryEntry>>? _historySub;
   StreamSubscription<List<IncomingTransferRequest>>? _incomingSub;
   StreamSubscription<List<IncomingPairingRequest>>? _incomingPairingSub;
-  StreamSubscription<List<RemoteUnpairNotice>>? _remoteUnpairSub;
+  StreamSubscription<RemoteUnpairNotice>? _remoteUnpairSub;
   StreamSubscription<List<IncomingManualConnectRequest>>? _incomingManualConnectSub;
-  StreamSubscription<List<RemoteManualDisconnectNotice>>? _remoteManualDisconnectSub;
+  StreamSubscription<RemoteManualDisconnectNotice>? _remoteManualDisconnectSub;
+  StreamSubscription<({String primaryIp, List<String> allIps})>? _localIpsSub;
   StreamSubscription<WebShareState>? _webSub;
   StreamSubscription<List<WebPeerConnectRequest>>? _webPeerReqSub;
   StreamSubscription<List<WebPeer>>? _webPeerSub;
@@ -618,8 +640,6 @@ class AppController extends Notifier<AppState> {
   List<TransferHistoryEntry> _tcpHistory = const [];
   List<TransferHistoryEntry> _webHistory = const [];
   List<TransferHistoryEntry> _persistedHistory = const [];
-  final Map<String, TransferModel> _transferSessionMap =
-      <String, TransferModel>{};
   final Set<String> _gallerySyncedPaths = <String>{};
   final Set<String> _processedRemoteUnpairNoticeIds = <String>{};
   final Set<String> _processedRemoteManualDisconnectNoticeIds = <String>{};
@@ -784,45 +804,75 @@ class AppController extends Notifier<AppState> {
     }
 
     // Configure ports and modes before starting.
-    // When Full Private Mode is on, prefer the active profile's ports.
-    final activeProfile = _profileManager.activeProfile;
-    final listeningPort = restoredFullPrivateModeEnabled
-        ? (activeProfile?.listeningPort ?? restoredPrivateListeningPort)
-        : restoredCustomListeningPort;
+    await _discovery.ensureIdentityLoaded();
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      _supportDirPath = supportDir.path;
+    } catch (_) {
+      _supportDirPath = downloadDir;
+    }
 
-    final discoveryPort = restoredFullPrivateModeEnabled
-        ? (activeProfile?.discoveryPort ?? restoredPrivateDiscoveryPort)
-        : 45454;
-
-    final broadcastingEnabled = !restoredSemiPrivateModeEnabled;
-
-    _discovery.configure(
-      discoveryPort: discoveryPort,
-      listeningPort: listeningPort,
-      broadcastingEnabled: broadcastingEnabled,
-      fullPrivateMode: restoredFullPrivateModeEnabled,
+    final initialConfig = _configCoordinator.buildConfig(
+      supportDir: _supportDirPath,
+      downloadDir: downloadDir,
+      deviceBaseName: _discovery.deviceBaseName,
+      deviceNumber: _discovery.deviceNumber,
+      manufacturerTag: _discovery.manufacturerTag,
+      platformTag: _discovery.platformTag,
+      effectiveDeviceType: restoredUseDefaultDeviceIcon
+          ? _discovery.effectiveDeviceType
+          : restoredCustomDeviceIcon,
+      deviceId: _discovery.deviceId,
+      fullPrivateModeEnabled: restoredFullPrivateModeEnabled,
+      activeProfile: _profileManager.activeProfile,
+      privateDiscoveryPort: restoredPrivateDiscoveryPort,
+      privateListeningPort: restoredPrivateListeningPort,
+      customListeningPort: restoredCustomListeningPort,
+      semiPrivateModeEnabled: restoredSemiPrivateModeEnabled,
+      requirePairingCodeForDirectTransfers: restoredRequirePairingCode,
+      manualConnectEnabled: restoredManualConnectEnabled,
+      categorizeReceivedFiles: restoredCategorizeReceivedFiles,
+      trustedPeers: restoredTrustedPeers,
     );
 
-    // Parallelize discovery and transfer startup
+    // Start the active network engine (Rust Native Assets FFI or Dart fallback)
     try {
-      await Future.wait<void>([
-        _discovery.start(),
-        _transfer.startReceiver(
-          saveDirectory: downloadDir,
-          port: listeningPort,
-          categorizeFiles: restoredCategorizeReceivedFiles,
-        ),
-      ]);
+      final identity = await _engine.start(initialConfig);
+      _localTlsSha256 = identity.tlsCertificateSha256;
+      if (_appleMdnsBridge != null && _localTlsSha256.isNotEmpty) {
+        unawaited(
+          _appleMdnsBridge!.start(
+            config: initialConfig,
+            tlsSha256: _localTlsSha256,
+          ),
+        );
+      }
     } catch (e) {
       if (kDebugMode) {
         print('Error starting network services: $e');
       }
     }
 
-    final localIp = await localIpFuture;
-    final localIps = await localIpsFuture;
+    String localIp;
+    List<String> localIps;
+    if (_engine.isRustBacked) {
+      try {
+        final ips = await _engine.getLocalIps();
+        localIp = ips.primaryIp;
+        localIps = ips.allIps;
+      } catch (_) {
+        localIp = await localIpFuture;
+        localIps = await localIpsFuture;
+      }
+    } else {
+      localIp = await localIpFuture;
+      localIps = await localIpsFuture;
+    }
 
     // Update state with all settings (now that identity/discovery is started and loaded)
+    if (!ref.mounted) {
+      return;
+    }
     state = state.copyWith(
       downloadDirectory: downloadDir,
       themeMode: restoredThemeMode,
@@ -887,6 +937,7 @@ class AppController extends Notifier<AppState> {
         await Future<void>.delayed(
           Duration.zero,
         ); // Yield to allow UI to render
+        if (!ref.mounted) return;
         _setupStreamSubscribers();
         unawaited(_updateTransferIdentity());
       }),
@@ -899,6 +950,7 @@ class AppController extends Notifier<AppState> {
     unawaited(
       Future<void>(() async {
         await Future<void>.delayed(const Duration(seconds: 6));
+        if (!ref.mounted) return;
         if (state.devices.isEmpty) {
           await scanLocalSubnetForDevices();
         }
@@ -917,9 +969,9 @@ class AppController extends Notifier<AppState> {
   }
 
   void _setupStreamSubscribers() {
-    _devicesSub ??= _discovery.devicesStream.listen((devices) {
+    _devicesSub ??= _engine.devicesStream.listen((devices) {
       final previousFavorites = state.favoritePeers;
-      final syncedFavorites = _syncFavoritePeersWithDevices(
+      final syncedFavorites = _trustCoordinator.syncFavoritesWithDevices(
         previousFavorites,
         devices,
       );
@@ -929,45 +981,58 @@ class AppController extends Notifier<AppState> {
       }
     });
 
-    _activeSub ??= _transfer.activeTransfersStream.listen((activeTransfers) {
-      if (activeTransfers.isNotEmpty && !state.transferSessionActive) {
-        _transferSessionMap.clear();
-        for (final transfer in activeTransfers) {
-          _transferSessionMap[transfer.id] = transfer;
-        }
+    _localIpsSub ??= _engine.localIpsStream.listen((ips) {
+      if (!ref.mounted) return;
+      if (ips.primaryIp != state.localIp ||
+          !listEquals(ips.allIps, state.localIps)) {
+        state = state.copyWith(localIp: ips.primaryIp, localIps: ips.allIps);
+      }
+    });
+    unawaited(refreshLocalIps());
+
+    _activeSub ??= _engine.activeTransfersStream.listen((activeTransfers) {
+      final res = _sessionCoordinator.onActiveTransfers(
+        activeTransfers: activeTransfers,
+        currentlyActive: state.transferSessionActive,
+      );
+      if (res.becameActive) {
         state = state.copyWith(
           activeTransfers: activeTransfers,
           transferSessionActive: true,
-          transferSessionItems: _sortedTransferSessionItems(),
+          transferSessionItems: res.items,
         );
         return;
-      }
-
-      if (state.transferSessionActive) {
-        for (final transfer in activeTransfers) {
-          _transferSessionMap[transfer.id] = transfer;
-        }
       }
 
       state = state.copyWith(
         activeTransfers: activeTransfers,
         transferSessionItems: state.transferSessionActive
-            ? _sortedTransferSessionItems()
+            ? res.items
             : state.transferSessionItems,
       );
     });
 
-    _completedTransferSub ??= _transfer.completedTransfersStream.listen((
-      completedTransfer,
-    ) {
-      if (!state.transferSessionActive && state.activeTransfers.isEmpty) {
-        _transferSessionMap.clear();
-        state = state.copyWith(transferSessionActive: true);
-      }
-      _transferSessionMap[completedTransfer.id] = completedTransfer;
-      state = state.copyWith(
-        transferSessionItems: _sortedTransferSessionItems(),
+    _completedTransferSub ??= _engine.completedTransfersStream.listen((event) {
+      final completedTransfer = event.transfer;
+      final res = _sessionCoordinator.onCompletedTransfer(
+        completed: completedTransfer,
+        currentlyActive: state.transferSessionActive,
+        activeTransfersEmpty: state.activeTransfers.isEmpty,
       );
+      state = state.copyWith(
+        transferSessionActive: res.becameActive
+            ? true
+            : state.transferSessionActive,
+        transferSessionItems: res.items,
+      );
+      if (_engine.isRustBacked) {
+        final historyEntry = _sessionCoordinator.buildHistoryEntry(
+          transfer: completedTransfer,
+          duration: event.duration,
+        );
+        _tcpHistory = <TransferHistoryEntry>[historyEntry, ..._tcpHistory];
+        _emitCombinedHistory();
+      }
       if (completedTransfer.direction == TransferDirection.received &&
           completedTransfer.status == TransferStatus.completed &&
           state.saveMediaToGallery) {
@@ -979,42 +1044,44 @@ class AppController extends Notifier<AppState> {
       if (completedTransfer.direction == TransferDirection.sent &&
           completedTransfer.status == TransferStatus.canceled &&
           completedTransfer.errorMessage == 'Cancelled by recipient.') {
-        final notices = List<RecipientCancellationNotice>.from(state.pendingRecipientCancellationNotices)
-          ..add(RecipientCancellationNotice(
-            sessionId: completedTransfer.sessionId ?? completedTransfer.id,
-            deviceName: completedTransfer.deviceName,
-          ));
+        final notices = List<RecipientCancellationNotice>.from(
+          state.pendingRecipientCancellationNotices,
+        )..add(
+            RecipientCancellationNotice(
+              sessionId: completedTransfer.sessionId ?? completedTransfer.id,
+              deviceName: completedTransfer.deviceName,
+            ),
+          );
         state = state.copyWith(pendingRecipientCancellationNotices: notices);
       }
       unawaited(_enqueueTransferPreviewIfEligible(completedTransfer));
     });
 
-    _historySub ??= _transfer.historyStream.listen((history) {
-      _tcpHistory = history;
-      _emitCombinedHistory();
-    });
-
-    _incomingSub ??= _transfer.incomingRequestsStream.listen(
-      _onIncomingTransferRequests,
-    );
-    // The TCP receiver starts during bootstrap, before this subscription
-    // exists, and its request stream doesn't replay. A request that arrived
-    // in that window was never shown to the user and silently expired into a
-    // rejection, so catch up with whatever is already waiting.
-    final alreadyPending = _transfer.pendingIncomingRequests;
-    if (alreadyPending.isNotEmpty) {
-      _onIncomingTransferRequests(alreadyPending);
+    if (!_engine.isRustBacked) {
+      _historySub ??= _transfer.historyStream.listen((history) {
+        _tcpHistory = history;
+        _emitCombinedHistory();
+      });
     }
 
-    _incomingPairingSub ??= _transfer.incomingPairingRequestsStream.listen((
+    _incomingSub ??= _engine.incomingRequestsStream.listen(
+      _onIncomingTransferRequests,
+    );
+    if (!_engine.isRustBacked) {
+      final alreadyPending = _transfer.pendingIncomingRequests;
+      if (alreadyPending.isNotEmpty) {
+        _onIncomingTransferRequests(alreadyPending);
+      }
+    }
+
+    _incomingPairingSub ??= _engine.incomingPairingRequestsStream.listen((
       requests,
     ) {
       state = state.copyWith(pendingPairingRequests: requests);
     });
 
-    _incomingManualConnectSub ??= _transfer.incomingManualConnectRequestsStream.listen((
-      requests,
-    ) {
+    _incomingManualConnectSub ??=
+        _engine.incomingManualConnectRequestsStream.listen((requests) {
       state = state.copyWith(pendingManualConnectRequests: requests);
     });
 
@@ -1022,134 +1089,89 @@ class AppController extends Notifier<AppState> {
   }
 
   void _onIncomingTransferRequests(List<IncomingTransferRequest> requests) {
-      var incomingRequests = requests;
+    final filtered = _trustCoordinator.filterIncomingRequests(
+      requests: requests,
+      trustedPeers: state.trustedPeers,
+      requirePairingCode: state.requirePairingCodeForDirectTransfers,
+      showIncomingRequestList: state.showIncomingRequestList,
+      maxIncomingRequests: state.maxIncomingRequests,
+    );
+    for (final rejectedId in filtered.rejectedIds) {
+      unawaited(_engine.rejectIncomingRequest(rejectedId));
+    }
+    final incomingRequests = filtered.acceptedRequests;
 
-      if (state.requirePairingCodeForDirectTransfers) {
-        final trustedRequests = <IncomingTransferRequest>[];
-        for (final request in requests) {
-          if (_isIncomingRequestTrusted(request)) {
-            trustedRequests.add(request);
-            continue;
-          }
-          _transfer.rejectIncomingRequest(request.id);
-        }
-        incomingRequests = trustedRequests;
-      }
+    final nextIds = incomingRequests.map((request) => request.id).toSet();
+    final hasNewIncoming = nextIds.any(
+      (requestId) => !_knownIncomingRequestIds.contains(requestId),
+    );
+    _knownIncomingRequestIds
+      ..clear()
+      ..addAll(nextIds);
 
-      if (state.showIncomingRequestList) {
-        final maxRequests = state.maxIncomingRequests.clamp(1, 100);
-        if (incomingRequests.length > maxRequests) {
-          final overflow = incomingRequests.skip(maxRequests);
-          for (final request in overflow) {
-            _transfer.rejectIncomingRequest(request.id);
-          }
-          incomingRequests = incomingRequests
-              .take(maxRequests)
-              .toList(growable: false);
-        }
-      }
-
-      final nextIds = incomingRequests.map((request) => request.id).toSet();
-      final hasNewIncoming = nextIds.any(
-        (requestId) => !_knownIncomingRequestIds.contains(requestId),
+    if (state.showIncomingRequestList && hasNewIncoming) {
+      final pendingMessages = List<String>.from(state.pendingSystemMessages)
+        ..add('New incoming request detected');
+      state = state.copyWith(
+        pendingIncomingRequests: incomingRequests,
+        pendingSystemMessages: pendingMessages,
       );
-      _knownIncomingRequestIds
-        ..clear()
-        ..addAll(nextIds);
+      return;
+    }
 
-      if (state.showIncomingRequestList && hasNewIncoming) {
-        final pendingMessages = List<String>.from(state.pendingSystemMessages)
-          ..add('New incoming request detected');
-        state = state.copyWith(
-          pendingIncomingRequests: incomingRequests,
-          pendingSystemMessages: pendingMessages,
-        );
-        return;
-      }
-
-      state = state.copyWith(pendingIncomingRequests: incomingRequests);
+    state = state.copyWith(pendingIncomingRequests: incomingRequests);
   }
 
   void _setupRemainingStreamSubscribers() {
-    _remoteManualDisconnectSub ??= _transfer.remoteManualDisconnectNoticesStream.listen((notices) {
-      final nextNotices = List<RemoteManualDisconnectNotice>.from(state.pendingManualDisconnectNotices);
-      var updated = false;
-
-      for (final notice in notices) {
-        if (!_processedRemoteManualDisconnectNoticeIds.add(notice.id)) {
-          continue;
-        }
-
-        final matchedDevice = state.devices.where(
-          (d) {
-            final key = d.deviceId.trim().isEmpty ? d.ipAddress : d.deviceId.trim();
-            final noticeKey = notice.fromDeviceId.trim().isEmpty ? notice.fromAddress : notice.fromDeviceId.trim();
-            return key.toLowerCase() == noticeKey.toLowerCase();
-          },
-        ).firstOrNull;
-        // Older builds labelled subnet-probed peers as manual and let the
-        // user "disconnect" them. If we only know this peer through normal
-        // discovery there was never a manual connection on our side: don't
-        // drop it from the list or tell the user one was disconnected.
-        if (matchedDevice != null && !_discovery.isManualDevice(matchedDevice)) {
-          continue;
-        }
-
-        nextNotices.add(notice);
-        updated = true;
-
-        if (matchedDevice != null) {
-          _discovery.removeManualDevice(matchedDevice);
-        }
+    _remoteManualDisconnectSub ??=
+        _engine.remoteManualDisconnectNoticesStream.listen((notice) {
+      if (!_processedRemoteManualDisconnectNoticeIds.add(notice.id)) {
+        return;
       }
 
-      if (updated) {
-        state = state.copyWith(pendingManualDisconnectNotices: nextNotices);
+      final matchedDevice = state.devices.where((d) {
+        final key =
+            d.deviceId.trim().isEmpty ? d.ipAddress : d.deviceId.trim();
+        final noticeKey = notice.fromDeviceId.trim().isEmpty
+            ? notice.fromAddress
+            : notice.fromDeviceId.trim();
+        return key.toLowerCase() == noticeKey.toLowerCase();
+      }).firstOrNull;
+      if (matchedDevice != null && !_engine.isManualDevice(matchedDevice)) {
+        return;
       }
+
+      final nextNotices = List<RemoteManualDisconnectNotice>.from(
+        state.pendingManualDisconnectNotices,
+      )..add(notice);
+
+      if (matchedDevice != null) {
+        final key = matchedDevice.deviceId.trim().isEmpty
+            ? matchedDevice.ipAddress
+            : matchedDevice.deviceId.trim();
+        unawaited(_engine.removeManualDevice(key));
+      }
+
+      state = state.copyWith(pendingManualDisconnectNotices: nextNotices);
     });
 
-    _remoteUnpairSub ??= _transfer.remoteUnpairNoticesStream.listen((notices) {
-      var trustedPeers = state.trustedPeers;
-      var trustedPeersUpdated = false;
-      var messagesAdded = false;
-      final pendingMessages = List<String>.from(state.pendingSystemMessages);
-
-      for (final notice in notices) {
-        if (!_processedRemoteUnpairNoticeIds.add(notice.id)) {
-          continue;
-        }
-
-        final peerKey = trustedPeerKey(
-          notice.fromDeviceId,
-          notice.fromTlsCertificateSha256,
-        );
-        final next = trustedPeers
-            .where(
-              (peer) =>
-                  trustedPeerKey(peer.deviceId, peer.tlsCertificateSha256) !=
-                  peerKey,
-            )
-            .toList(growable: false);
-        if (next.length != trustedPeers.length) {
-          trustedPeers = next;
-          trustedPeersUpdated = true;
-          final fromName = notice.fromDeviceName.trim().isEmpty
-              ? 'A paired device'
-              : notice.fromDeviceName.trim();
-          pendingMessages.add('$fromName unpaired this device.');
-          messagesAdded = true;
-        }
+    _remoteUnpairSub ??= _engine.remoteUnpairNoticesStream.listen((notice) {
+      if (!_processedRemoteUnpairNoticeIds.add(notice.id)) {
+        return;
       }
-
-      if (trustedPeersUpdated) {
-        unawaited(_saveTrustedPeers(trustedPeers));
-      }
-
-      if (trustedPeersUpdated || messagesAdded) {
+      final result = _trustCoordinator.applyRemoteUnpair(
+        currentTrustedPeers: state.trustedPeers,
+        notice: notice,
+      );
+      if (result.changed) {
+        unawaited(_saveTrustedPeers(result.trustedPeers));
+        final pendingMessages = List<String>.from(state.pendingSystemMessages)
+          ..addAll(result.systemMessages);
         state = state.copyWith(
-          trustedPeers: trustedPeers,
+          trustedPeers: result.trustedPeers,
           pendingSystemMessages: pendingMessages,
         );
+        unawaited(_syncEngineConfigIfRust());
       }
     });
 
@@ -1186,13 +1208,15 @@ class AppController extends Notifier<AppState> {
     _webCompletedTransferSub ??= _web.completedWebTransferStream.listen((
       completedTransfer,
     ) {
-      if (!state.transferSessionActive && state.activeTransfers.isEmpty) {
-        _transferSessionMap.clear();
-        state = state.copyWith(transferSessionActive: true);
-      }
-      _transferSessionMap[completedTransfer.id] = completedTransfer;
+      final res = _sessionCoordinator.onCompletedTransfer(
+        completed: completedTransfer,
+        currentlyActive: state.transferSessionActive,
+        activeTransfersEmpty: state.activeTransfers.isEmpty,
+      );
       state = state.copyWith(
-        transferSessionItems: _sortedTransferSessionItems(),
+        transferSessionActive:
+            res.becameActive ? true : state.transferSessionActive,
+        transferSessionItems: res.items,
       );
       if (completedTransfer.direction == TransferDirection.received &&
           completedTransfer.status == TransferStatus.completed &&
@@ -1211,27 +1235,23 @@ class AppController extends Notifier<AppState> {
   }
 
   void addManualDevice(DeviceModel device) {
-    _discovery.addManualDevice(device);
+    unawaited(_engine.addManualDevice(device));
   }
 
   bool isManualDevice(DeviceModel device) {
-    return state.manualConnectEnabled && _discovery.isManualDevice(device);
+    return state.manualConnectEnabled && _engine.isManualDevice(device);
   }
 
   void removeManualDevice(DeviceModel device) {
     unawaited(() async {
       try {
-        final localFingerprint = await _discovery.ensureLocalTlsCertificateSha256();
-        await _transfer.requestManualDisconnect(
-          target: device,
-          senderDeviceName: _taggedLocalName(),
-          senderDeviceId: state.localDeviceId,
-          senderTlsCertificateSha256: localFingerprint,
-          port: device.port ?? TcpTransferService.defaultPort,
-        );
+        await _engine.requestManualDisconnect(device);
       } catch (_) {}
     }());
-    _discovery.removeManualDevice(device);
+    final key = device.deviceId.trim().isEmpty
+        ? device.ipAddress.trim()
+        : device.deviceId.trim();
+    unawaited(_engine.removeManualDevice(key));
   }
 
   void dismissManualDisconnectNotice(String id) {
@@ -1242,6 +1262,9 @@ class AppController extends Notifier<AppState> {
   }
 
   Future<String> getLocalTlsCertificateSha256() async {
+    if (_engine.isRustBacked && _localTlsSha256.isNotEmpty) {
+      return _localTlsSha256;
+    }
     return _discovery.ensureLocalTlsCertificateSha256();
   }
 
@@ -1270,7 +1293,60 @@ class AppController extends Notifier<AppState> {
     return fresh;
   }
 
+  NetworkEngineConfig _buildCurrentEngineConfig() {
+    return _configCoordinator.buildConfig(
+      supportDir: _supportDirPath,
+      downloadDir: state.downloadDirectory,
+      deviceBaseName: state.localDeviceBaseName.isNotEmpty
+          ? state.localDeviceBaseName
+          : _discovery.deviceBaseName,
+      deviceNumber: state.localDeviceNumber > 0
+          ? state.localDeviceNumber
+          : _discovery.deviceNumber,
+      manufacturerTag: state.localDeviceManufacturer,
+      platformTag: state.localDevicePlatform.isNotEmpty
+          ? state.localDevicePlatform
+          : _discovery.platformTag,
+      effectiveDeviceType: state.useDefaultDeviceIcon
+          ? _discovery.effectiveDeviceType
+          : state.customDeviceIcon,
+      deviceId: state.localDeviceId.isNotEmpty
+          ? state.localDeviceId
+          : _discovery.deviceId,
+      fullPrivateModeEnabled: state.fullPrivateModeEnabled,
+      activeProfile: _profileManager.activeProfile,
+      privateDiscoveryPort: state.privateDiscoveryPort,
+      privateListeningPort: state.privateListeningPort,
+      customListeningPort: state.customListeningPort,
+      semiPrivateModeEnabled: state.semiPrivateModeEnabled,
+      requirePairingCodeForDirectTransfers:
+          state.requirePairingCodeForDirectTransfers,
+      manualConnectEnabled: state.manualConnectEnabled,
+      categorizeReceivedFiles: state.categorizeReceivedFiles,
+      trustedPeers: state.trustedPeers,
+    );
+  }
+
+  Future<void> _syncEngineConfigIfRust() async {
+    if (!_engine.isRustBacked) return;
+    try {
+      final cfg = _buildCurrentEngineConfig();
+      await _engine.configure(cfg);
+      if (_appleMdnsBridge != null && _localTlsSha256.isNotEmpty) {
+        await _appleMdnsBridge!.start(config: cfg, tlsSha256: _localTlsSha256);
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        print('[AppController] Rust engine configure error: $e');
+      }
+    }
+  }
+
   Future<void> _updateTransferIdentity() async {
+    if (_engine.isRustBacked) {
+      await _syncEngineConfigIfRust();
+      return;
+    }
     _transfer.targetResolver = _latestDiscoveredTarget;
     final fingerprint = await _discovery.ensureLocalTlsCertificateSha256();
     _transfer.setIdentity(
@@ -1284,7 +1360,7 @@ class AppController extends Notifier<AppState> {
   }
 
   Future<DeviceModel> checkDirectDevice(String ip, int port) async {
-    return _transfer.checkDirectDevice(
+    return _engine.checkDirectDevice(
       ip,
       port,
       userInitiatedDirectIp: state.manualConnectEnabled,
@@ -1337,6 +1413,10 @@ class AppController extends Notifier<AppState> {
     if (state.fullPrivateModeEnabled || _scanningSubnet) {
       return;
     }
+    if (_engine.isRustBacked) {
+      await _engine.scanLocalSubnet();
+      return;
+    }
     _scanningSubnet = true;
     try {
       await verifyProbedDevices();
@@ -1345,6 +1425,7 @@ class AppController extends Notifier<AppState> {
           .where((ip) => ip.isNotEmpty)
           .toSet();
       final knownIds = state.devices.map((d) => d.deviceId.trim()).toSet();
+      final allLocalIps = (await _discovery.getAllLocalIps()).toSet();
 
       void recordProbed(DeviceModel? device) {
         if (device == null || device.deviceId == _discovery.deviceId) {
@@ -1352,7 +1433,9 @@ class AppController extends Notifier<AppState> {
         }
         final devId = device.deviceId.trim();
         final devIp = device.ipAddress.trim();
-        if (knownIds.contains(devId) || knownIps.contains(devIp)) {
+        if (allLocalIps.contains(devIp) ||
+            knownIds.contains(devId) ||
+            knownIps.contains(devIp)) {
           return;
         }
         knownIds.add(devId);
@@ -1362,7 +1445,8 @@ class AppController extends Notifier<AppState> {
 
       // 1) Fast unicast recovery of recently known LAN peers.
       final remembered = _discovery.knownPeerEndpoints
-          .where((peer) => !knownIps.contains(peer.ip))
+          .where((peer) =>
+              !knownIps.contains(peer.ip) && !allLocalIps.contains(peer.ip))
           .toList(growable: false);
       if (remembered.isNotEmpty) {
         final fastResults = await Future.wait(
@@ -1385,20 +1469,21 @@ class AppController extends Notifier<AppState> {
         }
       }
 
-      // 2) Gentle /24 subnet sweep skipping IPs already present in state.devices.
+      // 2) Gentle /24 subnet sweep skipping all local adapter IPs and already-visible IPs.
       final localIp = await _discovery.getLocalIp();
       final parts = localIp.split('.');
       if (parts.length != 4) {
         return;
       }
-      final selfLastOctet = int.tryParse(parts[3]);
       final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
 
       const perProbeTimeout = Duration(milliseconds: 350);
       const batchSize = 12;
       final candidates = [
         for (var i = 1; i <= 254; i++)
-          if (i != selfLastOctet && !knownIps.contains('$prefix.$i')) '$prefix.$i',
+          if (!allLocalIps.contains('$prefix.$i') &&
+              !knownIps.contains('$prefix.$i'))
+            '$prefix.$i',
       ];
 
       for (var i = 0; i < candidates.length; i += batchSize) {
@@ -1452,15 +1537,34 @@ class AppController extends Notifier<AppState> {
       );
     }
 
-    final localFingerprint = await _discovery.ensureLocalTlsCertificateSha256();
-    return _transfer.sendFiles(
+    return _engine.sendFiles(
       target: target,
       filePaths: filePaths,
-      senderDeviceName: _taggedLocalName(),
-      senderDeviceId: state.localDeviceId,
-      senderTlsCertificateSha256: localFingerprint,
       pairingCode: pairingCode,
-      port: target.port ?? TcpTransferService.defaultPort,
+    );
+  }
+
+  /// Sends [filePaths] to all [targets] simultaneously on the active engine
+  /// (Tokio parallel tasks in Rust, or concurrent futures in Dart fallback).
+  Future<void> sendFilesParallel(
+    List<DeviceModel> targets,
+    List<String> filePaths, {
+    String? pairingCode,
+  }) async {
+    if (targets.isEmpty) return;
+    if (state.requirePairingCodeForDirectTransfers) {
+      for (final target in targets) {
+        if (!isTargetTrusted(target)) {
+          throw StateError(
+            '${target.taggedName} is not paired yet. Pair this device before sending files.',
+          );
+        }
+      }
+    }
+    return _engine.sendFilesParallel(
+      targets: targets,
+      filePaths: filePaths,
+      pairingCode: pairingCode,
     );
   }
 
@@ -1490,24 +1594,14 @@ class AppController extends Notifier<AppState> {
         deviceName: request.fromDeviceName,
         tlsCertificateSha256: request.fromTlsCertificateSha256,
       );
-      _transfer.approveIncomingPairingRequest(request.id);
+      await _engine.respondPairing(request.id, approved: true);
       return;
     }
-    _transfer.rejectIncomingPairingRequest(request.id);
+    await _engine.respondPairing(request.id, approved: false);
   }
 
   Future<bool> requestManualConnect(DeviceModel target) async {
-    final localFingerprint = await _discovery.ensureLocalTlsCertificateSha256();
-    return _transfer.requestManualConnect(
-      target: target,
-      senderDeviceName: _taggedLocalName(),
-      senderDeviceId: state.localDeviceId,
-      senderTlsCertificateSha256: localFingerprint,
-      senderDevicePlatform: state.localDevicePlatform,
-      senderDeviceType: state.customDeviceIcon.name,
-      senderPort: getActiveListeningPort(),
-      port: target.port ?? TcpTransferService.defaultPort,
-    );
+    return _engine.requestManualConnect(target);
   }
 
   Future<void> respondToIncomingManualConnectRequest(
@@ -1532,10 +1626,10 @@ class AppController extends Notifier<AppState> {
         port: request.fromPort ?? TcpTransferService.defaultPort,
       );
       addManualDevice(device);
-      _transfer.approveIncomingManualConnectRequest(request.id);
+      await _engine.respondManualConnect(request.id, approved: true);
       return;
     }
-    _transfer.rejectIncomingManualConnectRequest(request.id);
+    await _engine.respondManualConnect(request.id, approved: false);
   }
 
   void cancelPairing(String targetDeviceId) {
@@ -1562,14 +1656,9 @@ class AppController extends Notifier<AppState> {
       );
     }
 
-    final localFingerprint = await _discovery.ensureLocalTlsCertificateSha256();
-    final pairingResult = await _transfer.requestPairing(
+    final pairingResult = await _engine.requestPairing(
       target: device,
-      senderDeviceName: _taggedLocalName(),
-      senderDeviceId: state.localDeviceId,
-      senderTlsCertificateSha256: localFingerprint,
       pairingCode: pairingCode,
-      port: device.port ?? TcpTransferService.defaultPort,
     );
     if (!pairingResult.accepted) {
       throw StateError('Pairing was rejected or timed out.');
@@ -1630,15 +1719,7 @@ class AppController extends Notifier<AppState> {
         );
       }
 
-      final localFingerprint = await _discovery
-          .ensureLocalTlsCertificateSha256();
-      final accepted = await _transfer.requestUnpair(
-        target: device,
-        senderDeviceName: _taggedLocalName(),
-        senderDeviceId: state.localDeviceId,
-        senderTlsCertificateSha256: localFingerprint,
-        port: device.port ?? TcpTransferService.defaultPort,
-      );
+      final accepted = await _engine.requestUnpair(device);
       if (!accepted) {
         throw StateError(
           'Unpair request failed. Ensure both devices are online and open.',
@@ -1777,6 +1858,7 @@ class AppController extends Notifier<AppState> {
 
     state = state.copyWith(trustedPeers: updated);
     await _saveTrustedPeers(updated);
+    unawaited(_syncEngineConfigIfRust());
   }
 
   Future<void> _removeTrustedPeerByKey(String targetKey) async {
@@ -1789,6 +1871,7 @@ class AppController extends Notifier<AppState> {
         .toList(growable: false);
     state = state.copyWith(trustedPeers: updated);
     await _saveTrustedPeers(updated);
+    unawaited(_syncEngineConfigIfRust());
   }
 
   Future<bool> ensureStoragePermission({
@@ -1856,22 +1939,30 @@ class AppController extends Notifier<AppState> {
     return true;
   }
 
+  Future<void> refreshLocalIps() async {
+    try {
+      final ips = await _engine.getLocalIps();
+      if (!ref.mounted) return;
+      if (ips.primaryIp != state.localIp ||
+          !listEquals(ips.allIps, state.localIps)) {
+        state = state.copyWith(localIp: ips.primaryIp, localIps: ips.allIps);
+      }
+    } catch (_) {}
+  }
+
   Future<void> refreshNearbyDevices() async {
-    await _discovery.refreshNow();
-    // Always run gentle unicast/subnet fallback on explicit refresh (skipping
-    // already-visible IPs) so a vanished peer reappears even when other peers
-    // remain online in state.devices.
-    await scanLocalSubnetForDevices();
+    await refreshLocalIps();
+    await _engine.refreshNearbyDevices();
+    if (!_engine.isRustBacked) {
+      await scanLocalSubnetForDevices();
+    }
   }
 
   /// Just the fast broadcast/mDNS re-announce, deliberately without the
   /// subnet-probe fallback above — safe to call frequently (e.g. from a
-  /// periodic background timer). Probing all ~253 addresses on the subnet
-  /// every couple of seconds would peg the network/CPU and make the app feel
-  /// like it's frozen; that fallback is only appropriate for a one-off,
-  /// user-initiated refresh.
+  /// periodic background timer).
   Future<void> refreshNearbyDevicesLightweight() {
-    return _discovery.refreshNow();
+    return _engine.refreshNearbyDevices();
   }
 
   Future<int> stageFilesForWebPeers({
@@ -1882,7 +1973,7 @@ class AppController extends Notifier<AppState> {
   }
 
   void cancelTransfer(String id) {
-    _transfer.cancelTransfer(id);
+    unawaited(_engine.cancelTransfer(id));
   }
 
   Future<void> cancelTransferSession(String sessionId) {
@@ -1901,39 +1992,27 @@ class AppController extends Notifier<AppState> {
         .toList();
     if (sessionItems.isEmpty) return;
 
-    // Tell the TCP layer to stop queuing new files for all active sessions.
+    // Tell the engine to stop queuing new files for all active sessions.
     for (final sessionId in targetIds) {
-      _transfer.cancelTransferSession(sessionId);
+      await _engine.cancelTransferSession(sessionId);
     }
 
     for (final item in sessionItems) {
       if (item.status == TransferStatus.transferring ||
           item.status == TransferStatus.connecting) {
         if (item.direction == TransferDirection.received) {
-          await _transfer.cancelTransferByReceiver(item.id);
+          await _engine.cancelTransferByReceiver(item.id);
         } else {
-          _transfer.cancelTransfer(item.id);
+          await _engine.cancelTransfer(item.id);
         }
       }
     }
 
-    // Mark every non-terminal session item as cancelled immediately in the map.
-    for (final item in sessionItems) {
-      if (!_isTerminalStatus(item.status)) {
-        final current = _transferSessionMap[item.id];
-        if (current != null) {
-          _transferSessionMap[item.id] = current.copyWith(
-            status: TransferStatus.canceled,
-            errorMessage: item.direction == TransferDirection.received
-                ? 'Cancelled by recipient.'
-                : 'Cancelled by sender.',
-          );
-        }
-      }
-    }
+    // Mark every non-terminal session item as cancelled immediately.
+    _sessionCoordinator.markItemsCanceled(sessionItems);
 
     state = state.copyWith(
-      transferSessionItems: _sortedTransferSessionItems(),
+      transferSessionItems: _sessionCoordinator.sortedItems(),
     );
   }
 
@@ -1957,7 +2036,7 @@ class AppController extends Notifier<AppState> {
       _prefs?.setBool(_fullPrivateModeEnabledKey, false);
       _prefs?.setInt(_privateDiscoveryPortKey, 45454);
       _prefs?.setInt(_privateListeningPortKey, TcpTransferService.defaultPort);
-      _discovery.clearManualDevices();
+      unawaited(_engine.clearManualDevices());
       unawaited(_updateNetworkServices());
     } else {
       state = state.copyWith(advancedFeaturesEnabled: true);
@@ -1974,8 +2053,9 @@ class AppController extends Notifier<AppState> {
     state = state.copyWith(manualConnectEnabled: value);
     _prefs?.setBool(_manualConnectEnabledKey, value);
     if (!value) {
-      _discovery.clearManualDevices();
+      unawaited(_engine.clearManualDevices());
     }
+    unawaited(_syncEngineConfigIfRust());
   }
 
   void setSemiPrivateModeEnabled(bool value) {
@@ -2036,17 +2116,17 @@ class AppController extends Notifier<AppState> {
     await _prefs!.setBool(_fullPrivateModeEnabledKey, false);
     await _prefs!.setInt(_privateDiscoveryPortKey, 45454);
     await _prefs!.setInt(_privateListeningPortKey, TcpTransferService.defaultPort);
-    _discovery.clearManualDevices();
+    await _engine.clearManualDevices();
 
     await _updateNetworkServices();
   }
 
   void approveIncomingRequest(String id) {
-    _transfer.approveIncomingRequest(id);
+    unawaited(_engine.approveIncomingRequest(id));
   }
 
   void rejectIncomingRequest(String id) {
-    _transfer.rejectIncomingRequest(id);
+    unawaited(_engine.rejectIncomingRequest(id));
   }
 
   Future<void> startWebShare({
@@ -2195,13 +2275,16 @@ class AppController extends Notifier<AppState> {
     if (categorize) {
       await FileUtils.ensureCategoryFoldersExist(target.path);
     }
-    _transfer.updateSaveDirectory(target.path, categorizeFiles: categorize);
+    if (!_engine.isRustBacked) {
+      _transfer.updateSaveDirectory(target.path, categorizeFiles: categorize);
+    }
     state = state.copyWith(
       downloadDirectory: target.path,
       categorizeReceivedFiles: categorize,
       rememberCategorizeFilesChoice:
           rememberCategorizeChoice ?? state.rememberCategorizeFilesChoice,
     );
+    unawaited(_syncEngineConfigIfRust());
     await _saveDownloadDirectory(target.path);
     unawaited(_saveCategorizeReceivedFiles(categorize));
     if (rememberCategorizeChoice != null) {
@@ -2221,9 +2304,15 @@ class AppController extends Notifier<AppState> {
     if (value && state.downloadDirectory.isNotEmpty) {
       await FileUtils.ensureCategoryFoldersExist(state.downloadDirectory);
     }
-    _transfer.updateSaveDirectory(state.downloadDirectory, categorizeFiles: value);
+    if (!_engine.isRustBacked) {
+      _transfer.updateSaveDirectory(
+        state.downloadDirectory,
+        categorizeFiles: value,
+      );
+    }
     state = state.copyWith(categorizeReceivedFiles: value);
     unawaited(_saveCategorizeReceivedFiles(value));
+    unawaited(_syncEngineConfigIfRust());
   }
 
   /// Rate-limited background sweep of self-cleaning temp/staging locations
@@ -2241,15 +2330,29 @@ class AppController extends Notifier<AppState> {
   Future<void> onAppResumed() async {
     await Future.wait<void>([
       runAutomaticCacheCleanupIfDue(),
-      _discovery.ensureHealthyAfterResume(),
-      if (state.downloadDirectory.isNotEmpty)
-        _transfer.ensureReceiverHealthyAfterResume(
-          saveDirectory: state.downloadDirectory,
-          port: getActiveListeningPort(),
-          categorizeFiles: state.categorizeReceivedFiles,
-        ),
+      _engine.onAppResumed(),
     ]);
-    await verifyProbedDevices();
+    await refreshLocalIps();
+    // On mobile lock-screen wake or after an in-place app update, Wi-Fi
+    // interfaces can take 1-2s to re-associate; re-query so the IP never
+    // stays stuck as empty/stale.
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 1500), () {
+        if (!ref.mounted) return Future<void>.value();
+        return refreshLocalIps();
+      }),
+    );
+    if (_appleMdnsBridge != null && _localTlsSha256.isNotEmpty) {
+      unawaited(
+        _appleMdnsBridge!.start(
+          config: _buildCurrentEngineConfig(),
+          tlsSha256: _localTlsSha256,
+        ),
+      );
+    }
+    if (!_engine.isRustBacked) {
+      await verifyProbedDevices();
+    }
     if (!state.fullPrivateModeEnabled && state.devices.isEmpty) {
       unawaited(
         Future<void>.delayed(const Duration(seconds: 2), () {
@@ -2276,11 +2379,14 @@ class AppController extends Notifier<AppState> {
       requirePairingCodeForDirectTransfers: value,
       quickSaveMode: forcedMode,
     );
-    unawaited(_discovery.updatePairingModeEnabled(value));
+    if (!_engine.isRustBacked) {
+      unawaited(_discovery.updatePairingModeEnabled(value));
+    }
     unawaited(_saveRequirePairingCode(value));
     if (value) {
       unawaited(_saveQuickSaveMode(QuickSaveMode.off));
     }
+    unawaited(_syncEngineConfigIfRust());
   }
 
   void setQuickSaveMode(QuickSaveMode mode) {
@@ -2493,10 +2599,10 @@ class AppController extends Notifier<AppState> {
   }
 
   Future<void> shutdownNetworkServices() async {
-    await _discovery.stop();
+    await _appleMdnsBridge?.stop();
+    await _engine.stop();
     await _tempShare.stop();
     await _web.stop();
-    await _transfer.stopReceiver();
   }
 
   Future<void> clearAllHistory() async {
@@ -2534,7 +2640,7 @@ class AppController extends Notifier<AppState> {
   }
 
   void closeTransferSession() {
-    _transferSessionMap.clear();
+    _sessionCoordinator.clear();
     state = state.copyWith(
       transferSessionActive: false,
       transferSessionItems: const <TransferModel>[],
@@ -2596,23 +2702,10 @@ class AppController extends Notifier<AppState> {
     };
   }
 
-  List<TransferModel> _sortedTransferSessionItems() {
-    final items = _transferSessionMap.values.toList(growable: false)
-      ..sort((a, b) => a.startedAt.compareTo(b.startedAt));
-    return items;
-  }
-
-  static bool _isTerminalStatus(TransferStatus status) {
-    return status == TransferStatus.completed ||
-        status == TransferStatus.failed ||
-        status == TransferStatus.canceled;
-  }
-
   Future<void> _updateNetworkServices() async {
     // Guard against overlapping stop/start cycles: rapidly toggling settings
     // (e.g. Full Private Mode) can otherwise race two concurrent teardown +
-    // recreate cycles against the same native discovery objects, which is
-    // especially unsafe on iOS/macOS's Bonjour implementation.
+    // recreate cycles against the same native discovery objects.
     if (_updatingNetworkServices) {
       _networkServicesUpdatePending = true;
       return;
@@ -2622,36 +2715,14 @@ class AppController extends Notifier<AppState> {
       do {
         _networkServicesUpdatePending = false;
         try {
-          await _discovery.stop().timeout(const Duration(seconds: 5));
-          await _transfer.stopReceiver().timeout(const Duration(seconds: 5));
-
-          // When Full Private Mode is active, derive ports from the active profile.
-          final activeProfile = _profileManager.activeProfile;
-          final listeningPort = state.fullPrivateModeEnabled
-              ? (activeProfile?.listeningPort ?? state.privateListeningPort)
-              : state.customListeningPort;
-
-          final discoveryPort = state.fullPrivateModeEnabled
-              ? (activeProfile?.discoveryPort ?? state.privateDiscoveryPort)
-              : 45454;
-
-          final broadcastingEnabled = !state.semiPrivateModeEnabled;
-
-          _discovery.configure(
-            discoveryPort: discoveryPort,
-            listeningPort: listeningPort,
-            broadcastingEnabled: broadcastingEnabled,
-            fullPrivateMode: state.fullPrivateModeEnabled,
-          );
-
-          await Future.wait<void>([
-            _discovery.start(),
-            _transfer.startReceiver(
-              saveDirectory: state.downloadDirectory,
-              port: listeningPort,
-              categorizeFiles: state.categorizeReceivedFiles,
-            ),
-          ]).timeout(const Duration(seconds: 10));
+          final cfg = _buildCurrentEngineConfig();
+          await _engine.configure(cfg).timeout(const Duration(seconds: 10));
+          if (_appleMdnsBridge != null && _localTlsSha256.isNotEmpty) {
+            await _appleMdnsBridge!.start(
+              config: cfg,
+              tlsSha256: _localTlsSha256,
+            );
+          }
         } catch (e) {
           if (kDebugMode) {
             print('Error updating network services: $e');
@@ -3005,21 +3076,6 @@ class AppController extends Notifier<AppState> {
     return false;
   }
 
-  bool _isIncomingRequestTrusted(IncomingTransferRequest request) {
-    final fromDeviceId = (request.fromDeviceId ?? '').trim();
-    final fingerprint = (request.fromTlsCertificateSha256 ?? '')
-        .trim()
-        .toLowerCase();
-    if (fromDeviceId.isEmpty || fingerprint.isEmpty) {
-      return false;
-    }
-    final expected = trustedPeerKey(fromDeviceId, fingerprint);
-    return state.trustedPeers.any(
-      (peer) =>
-          trustedPeerKey(peer.deviceId, peer.tlsCertificateSha256) == expected,
-    );
-  }
-
   List<TrustedPeer> _restoreTrustedPeers(List<String> encodedItems) {
     final restored = <TrustedPeer>[];
     final seen = <String>{};
@@ -3082,54 +3138,6 @@ class AppController extends Notifier<AppState> {
         .map((peer) => jsonEncode(peer.toJson()))
         .toList(growable: false);
     await _prefs!.setStringList(_favoritePeersKey, encoded);
-  }
-
-  List<FavoritePeer> _syncFavoritePeersWithDevices(
-    List<FavoritePeer> favorites,
-    List<DeviceModel> devices,
-  ) {
-    if (favorites.isEmpty || devices.isEmpty) {
-      return favorites;
-    }
-
-    final byId = <String, DeviceModel>{};
-    for (final device in devices) {
-      final id = device.deviceId.trim().toLowerCase();
-      if (id.isEmpty) {
-        continue;
-      }
-      byId[id] = device;
-    }
-
-    if (byId.isEmpty) {
-      return favorites;
-    }
-
-    var changed = false;
-    final updated = favorites
-        .map((favorite) {
-          final device = byId[favorite.deviceId.trim().toLowerCase()];
-          if (device == null) {
-            return favorite;
-          }
-
-          final next = favorite.copyWith(
-            deviceName: device.taggedName.trim().isEmpty
-                ? device.deviceName.trim()
-                : device.taggedName.trim(),
-            manufacturer: device.manufacturer.trim(),
-            platform: device.platform.trim(),
-            lastKnownIp: device.ipAddress.trim(),
-            lastSeenAt: device.lastSeen,
-          );
-          if (!_sameFavoritePeer(next, favorite)) {
-            changed = true;
-          }
-          return next;
-        })
-        .toList(growable: false);
-
-    return changed ? updated : favorites;
   }
 
   bool _sameFavoritePeer(FavoritePeer a, FavoritePeer b) {
@@ -3560,7 +3568,9 @@ class AppController extends Notifier<AppState> {
   void _disposeResources() {
     _probedVerifyTimer?.cancel();
     _probedVerifyTimer = null;
+    unawaited(_appleMdnsBridge?.stop());
     _devicesSub?.cancel();
+    _localIpsSub?.cancel();
     _activeSub?.cancel();
     _completedTransferSub?.cancel();
     _historySub?.cancel();

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.dropnet.DropNet</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>MIT</project_license>
+  <name>DropNet</name>
+  <summary>Fast, private, encrypted local network file sharing</summary>
+  <developer id="io.github.arijeetdas">
+    <name>Arijeet Das</name>
+  </developer>
+  <description>
+    <p>
+      DropNet lets you share files, folders, and text directly between your
+      Linux, Windows, macOS, Android, and iOS devices over your local Wi-Fi or
+      Ethernet network—with no internet connection, no cloud servers, and no
+      account required.
+    </p>
+    <p>
+      Powered by a native Rust networking core, DropNet provides automatic
+      nearby device discovery, end-to-end encrypted transfers, parallel
+      multi-device sending, an embedded web portal for devices without the app,
+      and temporary local share links.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.dropnet.DropNet.desktop</launchable>
+  <url type="homepage">https://github.com/arijeetdas/dropnet</url>
+  <url type="bugtracker">https://github.com/arijeetdas/dropnet/issues</url>
+  <url type="vcs-browser">https://github.com/arijeetdas/dropnet</url>
+  <categories>
+    <category>Network</category>
+    <category>FileTransfer</category>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword>file sharing</keyword>
+    <keyword>LAN transfer</keyword>
+    <keyword>local network</keyword>
+    <keyword>offline transfer</keyword>
+    <keyword>cross-platform</keyword>
+  </keywords>
+  <provides>
+    <binary>dropnet</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="@VERSION@" date="@RELEASE_DATE@" />
+  </releases>
+</component>

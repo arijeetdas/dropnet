@@ -1,6 +1,9 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+
+import '../../widgets/app_header_back_button.dart';
+import '../../widgets/dropnet_toast.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/state/app_state.dart';
@@ -56,13 +59,7 @@ class _IncomingRequestsScreenState
           SliverAppBar.medium(
             title: const Text('Incoming Requests'),
             pinned: true,
-            leading: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: IconButton.filledTonal(
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: () => Navigator.of(context).maybePop(),
-              ),
-            ),
+            leading: const AppHeaderBackButton(),
           ),
           if (queue.isEmpty)
             SliverFillRemaining(
@@ -156,11 +153,10 @@ class _IncomingRequestsScreenState
     if (entry.webRequest != null) {
       controller.approveWebIncomingUpload(entry.webRequest!.id);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Web upload accepted'),
-            duration: Duration(seconds: 2),
-          ),
+        DropNetToast.success(
+          context,
+          'Web upload accepted',
+          duration: const Duration(seconds: 2),
         );
       }
       return;
@@ -184,11 +180,10 @@ class _IncomingRequestsScreenState
 
     controller.approveIncomingRequest(appReq.id);
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Request approved'),
-          duration: Duration(seconds: 2),
-        ),
+      DropNetToast.success(
+        context,
+        'Request approved',
+        duration: const Duration(seconds: 2),
       );
     }
   }
@@ -201,11 +196,10 @@ class _IncomingRequestsScreenState
       controller.rejectIncomingRequest(entry.appRequest!.id);
     }
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Request rejected'),
-          duration: Duration(seconds: 2),
-        ),
+      DropNetToast.info(
+        context,
+        'Request rejected',
+        duration: const Duration(seconds: 2),
       );
     }
   }

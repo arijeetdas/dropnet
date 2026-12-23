@@ -1,4 +1,6 @@
 import 'package:material_ui/material_ui.dart';
+
+import 'dropnet_toast.dart';
 import 'package:flutter/services.dart';
 
 class PairingCodeDialog extends StatefulWidget {
@@ -496,9 +498,7 @@ class _PairingCodeDialogState extends State<PairingCodeDialog> {
         FilledButton.tonalIcon(
           onPressed: () {
             Clipboard.setData(ClipboardData(text: code));
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Code copied to clipboard')),
-            );
+            DropNetToast.success(context, 'Code copied to clipboard');
           },
           icon: const Icon(Icons.copy_all_rounded),
           label: const Text('Copy Code'),

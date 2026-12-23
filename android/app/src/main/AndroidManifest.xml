@@ -11,9 +11,11 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
-        android:label="DropNet"
+        android:label="${appName}"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:fullBackupContent="false">
         <!-- The one and only app instance.
              - singleTask: at most one MainActivity exists; a new launch or
                share is delivered to it through onNewIntent.
@@ -56,7 +58,7 @@
         <activity
             android:name=".ShareReceiverActivity"
             android:exported="true"
-            android:label="DropNet"
+            android:label="${appName}"
             android:taskAffinity=""
             android:excludeFromRecents="true"
             android:noHistory="true"

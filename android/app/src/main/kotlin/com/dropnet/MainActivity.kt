@@ -1,11 +1,13 @@
 package com.dropnet
 
+import android.content.ClipData
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
 import android.content.Context
+import android.webkit.MimeTypeMap
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
@@ -1188,13 +1190,50 @@ class MainActivity : FlutterFragmentActivity() {
 		return scanSuccess
 	}
 
+	private fun resolveMimeTypeForFile(file: File): String {
+		val ext = file.extension.trim().lowercase()
+		if (ext.isNotEmpty()) {
+			val fromMap = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+			if (!fromMap.isNullOrBlank()) {
+				return fromMap.lowercase()
+			}
+			val fallback = when (ext) {
+				"mp4", "m4v" -> "video/mp4"
+				"mkv" -> "video/x-matroska"
+				"webm" -> "video/webm"
+				"mov" -> "video/quicktime"
+				"avi" -> "video/x-msvideo"
+				"3gp" -> "video/3gpp"
+				"mp3" -> "audio/mpeg"
+				"m4a" -> "audio/mp4"
+				"flac" -> "audio/flac"
+				"opus", "ogg" -> "audio/ogg"
+				"wav" -> "audio/wav"
+				"jpg", "jpeg" -> "image/jpeg"
+				"png" -> "image/png"
+				"webp" -> "image/webp"
+				"heic", "heif" -> "image/heic"
+				"gif" -> "image/gif"
+				"pdf" -> "application/pdf"
+				"apk" -> "application/vnd.android.package-archive"
+				"zip" -> "application/zip"
+				"txt", "log", "md" -> "text/plain"
+				else -> null
+			}
+			if (fallback != null) {
+				return fallback
+			}
+		}
+		return URLConnection.guessContentTypeFromName(file.name)?.lowercase() ?: "*/*"
+	}
+
 	private fun openFileExternally(path: String): Boolean {
 		val source = File(path)
 		if (!source.exists() || !source.isFile) {
 			return false
 		}
 
-		val mimeType = URLConnection.guessContentTypeFromName(source.name)?.lowercase() ?: "*/*"
+		val mimeType = resolveMimeTypeForFile(source)
 		val authority = "${applicationContext.packageName}.fileprovider"
 
 		val contentUri = runCatching {
@@ -1203,6 +1242,7 @@ class MainActivity : FlutterFragmentActivity() {
 
 		val intent = Intent(Intent.ACTION_VIEW).apply {
 			setDataAndType(contentUri, mimeType)
+			clipData = ClipData.newRawUri(source.name, contentUri)
 			addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 			addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 		}
@@ -1224,6 +1264,7 @@ class MainActivity : FlutterFragmentActivity() {
 
 		val chooserIntent = Intent.createChooser(intent, "Open with").apply {
 			addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+			addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 		}
 		startActivity(chooserIntent)
 		return true

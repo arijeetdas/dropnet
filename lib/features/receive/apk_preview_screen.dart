@@ -3,6 +3,8 @@ import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:material_ui/material_ui.dart';
+
+import '../../widgets/dropnet_toast.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -73,8 +75,9 @@ class _ApkPreviewScreenState extends ConsumerState<ApkPreviewScreen> {
     try {
       final started = await _inspector.install(_localPath);
       if (!started && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not start the installer for this file.')),
+        DropNetToast.error(
+          context,
+          'Could not start the installer for this file.',
         );
       }
     } finally {
@@ -199,9 +202,7 @@ class _ApkPreviewScreenState extends ConsumerState<ApkPreviewScreen> {
       Navigator.of(context).pop();
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to delete file: $error')),
-        );
+        DropNetToast.error(context, 'Failed to delete file: $error');
       }
     } finally {
       if (mounted) {
@@ -233,11 +234,13 @@ class _ApkPreviewScreenState extends ConsumerState<ApkPreviewScreen> {
                 style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
               )
             : null,
-        leading: Padding(
-          padding: const EdgeInsets.all(8.0),
-          child: _GlassCircleButton(
-            icon: Icons.arrow_back_rounded,
-            onPressed: () => Navigator.of(context).maybePop(),
+        leading: Center(
+          child: SizedBox.square(
+            dimension: 40,
+            child: _GlassCircleButton(
+              icon: Icons.arrow_back_rounded,
+              onPressed: () => Navigator.of(context).maybePop(),
+            ),
           ),
         ),
       ),

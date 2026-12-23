@@ -1152,9 +1152,14 @@ class TcpTransferService {
       final hashSink = _IncrementalDigestSink();
       final hashInput = sha256.startChunkedConversion(hashSink);
 
+      final actualTransferStart = DateTime.now();
       _updateTransfer(
         transferId,
-        (t) => t.copyWith(status: TransferStatus.transferring),
+        (t) => t.copyWith(
+          status: TransferStatus.transferring,
+          startedAt: actualTransferStart,
+          transferStartedAt: actualTransferStart,
+        ),
       );
 
       final openReader = reader;
@@ -1959,7 +1964,8 @@ class TcpTransferService {
         requireChecksum: true,
       );
       _activeReceiverSockets[transferId] = socket;
-      _active[transfer!.id] = TransferModel(
+        final now = DateTime.now();
+        _active[transfer!.id] = TransferModel(
         id: transfer!.id,
         fileName: transfer!.originalFileName,
         size: transfer!.expectedSize,
@@ -1967,7 +1973,8 @@ class TcpTransferService {
         speed: 0,
         status: TransferStatus.transferring,
         deviceName: fromDeviceName,
-        startedAt: DateTime.now(),
+        startedAt: now,
+        transferStartedAt: now,
         direction: TransferDirection.received,
         localPath: transfer!.file.path,
         sessionId: sessionId.isEmpty ? null : sessionId,
@@ -2032,6 +2039,7 @@ class TcpTransferService {
                   expectedSha: checksum,
                   requireChecksum: protocolVersion >= 2,
                 );
+                final now = DateTime.now();
                 _active[transfer!.id] = TransferModel(
                   id: transfer!.id,
                   fileName: transfer!.originalFileName,
@@ -2040,7 +2048,8 @@ class TcpTransferService {
                   speed: 0,
                   status: TransferStatus.transferring,
                   deviceName: fromDeviceName,
-                  startedAt: DateTime.now(),
+                  startedAt: now,
+                  transferStartedAt: now,
                   direction: TransferDirection.received,
                   localPath: transfer!.file.path,
                   sessionId: sessionId.isEmpty ? null : sessionId,
@@ -2871,20 +2880,28 @@ class TcpTransferService {
     _activeReceiverSockets.remove(id);
     _activeReceiverSessionKeys.remove(id);
     _activeSendSockets.remove(id);
-    final transfer = _active.remove(id);
-    if (transfer == null) {
+    final rawTransfer = _active.remove(id);
+    if (rawTransfer == null) {
       return;
     }
+    final completedAt = rawTransfer.completedAt ?? DateTime.now();
+    final transfer = rawTransfer.completedAt != null
+        ? rawTransfer
+        : rawTransfer.copyWith(completedAt: completedAt);
     if (!_completedController.isClosed) {
       _completedController.add(transfer);
     }
-    final duration = DateTime.now().difference(transfer.startedAt);
+    final effectiveStart = transfer.transferStartedAt;
+    final rawDuration = effectiveStart != null
+        ? completedAt.difference(effectiveStart)
+        : Duration.zero;
+    final duration = rawDuration.isNegative ? Duration.zero : rawDuration;
     _history.insert(
       0,
       TransferHistoryEntry(
         fileName: transfer.fileName,
         size: transfer.size,
-        date: DateTime.now(),
+        date: completedAt,
         deviceName: transfer.deviceName,
         status: transfer.status,
         duration: duration,

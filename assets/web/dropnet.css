@@ -181,7 +181,7 @@ button, input, textarea { font: inherit; color: inherit; }
 .hidden { display: none !important; }
 .dn-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
-svg[viewBox="0 0 24 24"]:not(.dn-platform-logo) {
+svg[viewBox="0 0 24 24"]:not(.dn-platform-logo):not(.dn-fill) {
   fill: none;
   stroke: currentColor;
   stroke-width: 1.9;
@@ -375,6 +375,7 @@ svg.dn-fill { fill: currentColor; stroke: none; }
 
 .dn-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
 .dn-section-head > .dn-chips { flex-wrap: nowrap; }
+.dn-section-head-left { display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
 .dn-section-head h2 { margin: 0; font-size: 1.15rem; font-weight: 800; letter-spacing: -0.02em; }
 .dn-count {
   min-width: 28px;
@@ -559,8 +560,8 @@ svg.dn-fill { fill: currentColor; stroke: none; }
 .dn-orb-ring:nth-child(3) { animation-delay: 2.4s; }
 .dn-orb-logo {
   position: relative;
-  width: 62%;
-  height: 62%;
+  width: 54%;
+  height: 54%;
   border-radius: 50%;
   box-shadow: 0 16px 34px -12px rgba(10, 155, 122, 0.7);
   animation: dn-float 6s ease-in-out infinite;
@@ -658,7 +659,7 @@ svg.dn-fill { fill: currentColor; stroke: none; }
   pointer-events: none;
 }
 .dn-share-hero > * { position: relative; }
-.dn-share-hero .dn-orb { margin: 0 0 22px -8px; --orb: 112px; }
+.dn-share-hero .dn-orb { margin: 4px 0 22px 0; --orb: 124px; }
 .dn-share-hero .dn-chips { margin-top: 16px; }
 .dn-stats {
   display: grid;
@@ -695,7 +696,7 @@ svg.dn-fill { fill: currentColor; stroke: none; }
 
 /* ---------------------------------------------------------- Portal page */
 .dn-connect { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 48px; align-items: center; }
-.dn-connect-hero .dn-orb { --orb: 150px; margin: 0 0 24px -14px; }
+.dn-connect-hero .dn-orb { --orb: 156px; margin: 4px 0 24px 0; }
 .dn-connect-hero .dn-title { font-size: clamp(2rem, 1.3rem + 3vw, 3.4rem); }
 .dn-steps { list-style: none; margin: 32px 0 0; padding: 0; display: grid; gap: 14px; }
 .dn-steps li { display: flex; align-items: center; gap: 14px; color: var(--text-2); font-weight: 600; animation: dn-rise 0.6s calc(var(--i) * 80ms + 300ms) var(--ease-out) both; }
@@ -1099,9 +1100,9 @@ progress.dn-progress::-moz-progress-bar { background: var(--brand-gradient); bor
 @keyframes dn-float { 50% { transform: translate3d(0, -5px, 0); } }
 @keyframes dn-ping { 0% { transform: scale(1); opacity: 0.7; } 100% { transform: scale(2.8); opacity: 0; } }
 @keyframes dn-radar {
-  0% { transform: scale(0.62); opacity: 0; }
+  0% { transform: scale(0.54); opacity: 0; }
   15% { opacity: 0.55; }
-  100% { transform: scale(1.35); opacity: 0; }
+  100% { transform: scale(1); opacity: 0; }
 }
 @keyframes dn-shake {
   20% { transform: translateX(-8px); }

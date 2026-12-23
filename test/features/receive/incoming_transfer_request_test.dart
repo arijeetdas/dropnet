@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dropnet/app.dart';
+import 'package:dropnet/core/engine/dart_fallback_network_engine.dart';
+import 'package:dropnet/core/engine/dropnet_engine_provider.dart';
 import 'package:dropnet/core/networking/discovery_service.dart';
 import 'package:dropnet/core/networking/tcp_transfer_service.dart';
 import 'package:dropnet/core/networking/web_server_service.dart';
@@ -264,14 +266,19 @@ void main() {
               'receive.categorizeReceivedFiles': false,
             });
 
+            final mockDiscovery = _MockDiscoveryService();
             final mockTcp = _MockTcpTransferService();
             await tester.pumpWidget(
               ProviderScope(
                 overrides: [
-                  discoveryServiceProvider.overrideWithValue(
-                    _MockDiscoveryService(),
-                  ),
+                  discoveryServiceProvider.overrideWithValue(mockDiscovery),
                   tcpTransferServiceProvider.overrideWithValue(mockTcp),
+                  networkEngineProvider.overrideWithValue(
+                    DartFallbackNetworkEngine(
+                      discovery: mockDiscovery,
+                      transfer: mockTcp,
+                    ),
+                  ),
                   historyDatabaseServiceProvider.overrideWithValue(historyDb),
                 ],
                 child: const DropNetApp(),

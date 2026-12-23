@@ -1,11 +1,15 @@
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:path/path.dart' as p;
 
+import '../../widgets/app_header_back_button.dart';
+import '../../widgets/dropnet_toast.dart';
 import '../../core/state/app_state.dart';
 import '../../core/utils/dialog_utils.dart';
 import '../../core/utils/file_utils.dart';
@@ -137,13 +141,7 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
           SliverAppBar.medium(
             title: const Text('History'),
             pinned: true,
-            leading: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: IconButton.filledTonal(
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: () => Navigator.of(context).maybePop(),
-              ),
-            ),
+            leading: const AppHeaderBackButton(),
           ),
           if (activeEntries.isEmpty)
             SliverFillRemaining(
@@ -222,10 +220,8 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 child: Row(
                   children: [
-                    IconButton.filledTonal(
-                      tooltip: 'Back',
+                    AppHeaderBackButton(
                       onPressed: () => _handleBackNavigation(context),
-                      icon: const Icon(Icons.arrow_back_rounded),
                     ),
                     const SizedBox(width: 10),
                     Text(
@@ -297,7 +293,6 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
     BuildContext context, {
     required TransferDirection direction,
   }) async {
-    final messenger = ScaffoldMessenger.maybeOf(context);
     final tabLabel = direction == TransferDirection.sent ? 'sent' : 'received';
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
@@ -419,13 +414,11 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
         .read(appControllerProvider.notifier)
         .clearHistoryByDirection(direction);
 
-    if (!mounted) {
+    if (!context.mounted) {
       return;
     }
 
-    messenger?.showSnackBar(
-      SnackBar(content: Text('All $tabLabel history deleted.')),
-    );
+    DropNetToast.info(context, 'All $tabLabel history deleted.');
   }
 
   _HistoryStats _computeStats(List<TransferHistoryEntry> entries) {
@@ -573,7 +566,7 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
       margin: EdgeInsets.zero,
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: () => _showInfoDialog(context, entry),
+        onTap: () => _openHistoryEntry(context, entry),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           child: Row(
@@ -737,12 +730,50 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
     );
   }
 
+  Future<void> _openHistoryEntry(
+    BuildContext context,
+    TransferHistoryEntry entry,
+  ) async {
+    final path = (entry.localPath ?? '').trim();
+    if (path.isEmpty || !await File(path).exists()) {
+      if (!context.mounted) return;
+      _showToast(context, 'File has been moved or is no longer available.');
+      return;
+    }
+
+    if (!kIsWeb && Platform.isAndroid) {
+      final opened = await ref
+          .read(mediaStoreServiceProvider)
+          .openFileExternally(path);
+      if (!context.mounted) return;
+      if (!opened) {
+        _showToast(context, 'No app available to open this file.');
+      }
+      return;
+    }
+
+    final result = await OpenFilex.open(path);
+    if (!context.mounted) return;
+    if (result.type == ResultType.fileNotFound) {
+      _showToast(context, 'File has been moved or is no longer available.');
+    } else if (result.type != ResultType.done) {
+      final msg = result.message.trim();
+      _showToast(
+        context,
+        msg.isEmpty ? 'Unable to open file.' : 'Unable to open file: $msg',
+      );
+    }
+  }
+
+  void _showToast(BuildContext context, String message) {
+    DropNetToast.warning(context, message);
+  }
+
   Future<void> _handleMenuAction(
     BuildContext context,
     _HistoryMenuAction action,
     TransferHistoryEntry entry,
   ) async {
-    final messenger = ScaffoldMessenger.maybeOf(context);
     switch (action) {
       case _HistoryMenuAction.information:
         await _showInfoDialog(context, entry);
@@ -751,12 +782,10 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
         await ref
             .read(appControllerProvider.notifier)
             .removeHistoryEntry(entry);
-        if (!mounted) {
+        if (!context.mounted) {
           return;
         }
-        messenger?.showSnackBar(
-          const SnackBar(content: Text('History entry deleted.')),
-        );
+        DropNetToast.info(context, 'History entry deleted.');
         break;
     }
   }
